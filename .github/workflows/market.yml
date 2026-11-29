@@ -116,6 +116,10 @@ jobs:
             ''|*[!0-9]*) : ;;
             *) EXTRA="--max-run-seconds $MAX_RUN" ;;
           esac
+          # 2026-11-29：轮询从 60s 降到 15s。单轮全量扫描本身约 44s
+          # （10 个符文 ticker + Valkyrie 5 部位），原先再 sleep 60s = ~104s/轮，
+          # 低价挂单（如昏厥符文 0.2）常在两轮之间被别人秒走。降低 sleep 提频。
+          EXTRA="$EXTRA --poll-seconds 15"
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DRY_RUN" = "true" ]; then
             echo "手动验证模式：只扫描一轮，不值守、不提交、不接力"
             node market-buy.mjs --dry-run 2>&1 | tee "$RUNNER_TEMP/daemon.log"
