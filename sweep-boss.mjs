@@ -169,8 +169,9 @@ const CONFIRM_EACH = args.includes("--confirm-each");
 // 硬门槛：sweep 前必须确认本角色本季真实通关层数 >= MIN_FLOOR，否则拒绝提交。
 // 2026-11-24 血泪教训：floor=27 时误做 20 笔 sweep，每笔少拿第28层积分约6000+分，
 // 20 笔共损失约 12万~14万分。用户定下铁律：没冲过目标层绝不 sweep。
-// 默认 28；可用 --min-floor N 覆盖；--min-floor 0 显式关闭校验（不推荐）。
-const MIN_FLOOR = Math.max(0, Math.min(30, Math.trunc(numArg("--min-floor", 28))));
+// 2026-11-30 AB 新赛季 Surtr，用户已通关满 30 层，门槛上调为 30（必须过30关才 sweep）。
+// 默认 30；可用 --min-floor N 覆盖；--min-floor 0 显式关闭校验（不推荐）。
+const MIN_FLOOR = Math.max(0, Math.min(30, Math.trunc(numArg("--min-floor", 30))));
 const FINAL_TRIES = Math.max(1, Math.min(60, Math.trunc(numArg("--final-tries", CFG.finalTries))));
 const FINAL_INTERVAL_MS = Math.max(200, numArg("--final-interval-ms", CFG.finalIntervalMs));
 const MAX_ROUNDS = Math.max(1, Math.min(10, Math.trunc(numArg("--max-rounds", CFG.maxRounds))));
