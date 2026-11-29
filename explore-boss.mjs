@@ -21,9 +21,9 @@
  *     门票点 6/11/16/21/26 层 = 爬到 5/10/15/20/25 层后各解锁一次。
  *
  * 目标层数：
- *   · 默认按 BOSS 决定：Surtr(211000)=29，其它三个(Laufey/Jormungandr/Hella)=28。
- *     依据你的实测：surtr 能到 29，hella 保底 28，其余一般 28 没问题。
- *   · --floor N 可整体覆盖；--surtr-floor N 单独改 Surtr 目标（默认 29）。
+ *   · 默认按 BOSS 决定：Surtr(211000)=30，其它三个(Laufey/Jormungandr/Hella)=28。
+ *     2026-11-30 AB 新赛季 Surtr：已通关满 30 层，Surtr 目标上调到 30（满层）。
+ *   · --floor N 可整体覆盖；--surtr-floor N 单独改 Surtr 目标（默认 30）。
  *
  * 权威数据源（只认链上）：
  *   · 个人 floor/maxFloor/bossId/赛季窗口：Heimdall6
@@ -46,7 +46,7 @@
  *
  * 参数：
  *   --floor N             目标层数（覆盖按 BOSS 的自动值）
- *   --surtr-floor N       Surtr 目标层数，默认 29
+ *   --surtr-floor N       Surtr 目标层数，默认 30
  *   --max-attempts N      最多提交多少笔 explore（防无限重试），默认 15
  *   --gap-ms N            两笔之间的间隔，默认 3000
  *   --final-tries N       单笔终态轮询轮数，默认 12
@@ -128,7 +128,7 @@ const numArg = (flag, def) => {
 };
 const FLOOR_OVERRIDE = args.includes("--floor") && Number.isFinite(Number(args[args.indexOf("--floor") + 1]))
   ? Math.trunc(Number(args[args.indexOf("--floor") + 1])) : null;
-const SURTR_FLOOR = Math.max(1, Math.min(TOTAL_FLOOR, Math.trunc(numArg("--surtr-floor", 29))));
+const SURTR_FLOOR = Math.max(1, Math.min(TOTAL_FLOOR, Math.trunc(numArg("--surtr-floor", 30))));
 const MAX_ATTEMPTS = Math.max(1, Math.min(60, Math.trunc(numArg("--max-attempts", 15))));
 const GAP_MS = Math.max(0, numArg("--gap-ms", 3000));
 const FINAL_TRIES = Math.max(1, Math.min(60, Math.trunc(numArg("--final-tries", CFG.confirmTries))));
@@ -489,12 +489,13 @@ async function selfTest() {
   ok("readSeasonFromRaw 解析 explore season=1445", readSeasonFromRaw(FALLBACK_EXPLORE_RAW) === 1445n);
   ok("readSeasonFromRaw 解析 unlock s=1445", readSeasonFromRaw(FALLBACK_UNLOCK_RAW) === 1445n);
 
-  // 目标层数按 BOSS
-  ok("Surtr 默认 29 层", computeTargetFloor(211000, null, 29) === 29);
-  ok("Hella 默认 28 层", computeTargetFloor(211003, null, 29) === 28);
-  ok("Laufey 默认 28 层", computeTargetFloor(211001, null, 29) === 28);
-  ok("--floor 覆盖为 29", computeTargetFloor(211003, 29, 29) === 29);
-  ok("目标不超过 30 层", computeTargetFloor(211000, 99, 29) === 30);
+  // 目标层数按 BOSS（2026-11-30 起 Surtr 默认上调到 30）
+  ok("Surtr 默认 30 层", computeTargetFloor(211000, null, 30) === 30);
+  ok("Surtr 实际默认值常量=30", SURTR_FLOOR === 30);
+  ok("Hella 默认 28 层", computeTargetFloor(211003, null, 30) === 28);
+  ok("Laufey 默认 28 层", computeTargetFloor(211001, null, 30) === 28);
+  ok("--floor 覆盖为 29", computeTargetFloor(211003, 29, 30) === 29);
+  ok("目标不超过 30 层", computeTargetFloor(211000, 99, 30) === 30);
 
   // 决策 planNext
   ok("floor>=target => done", planNext({ floor: 28, maxFloor: 30, finished: false }, 28).action === "done");
