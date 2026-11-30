@@ -169,9 +169,20 @@ const CONFIRM_EACH = args.includes("--confirm-each");
 // 硬门槛：sweep 前必须确认本角色本季真实通关层数 >= MIN_FLOOR，否则拒绝提交。
 // 2026-11-24 血泪教训：floor=27 时误做 20 笔 sweep，每笔少拿第28层积分约6000+分，
 // 20 笔共损失约 12万~14万分。用户定下铁律：没冲过目标层绝不 sweep。
-// 2026-11-30 AB 新赛季 Surtr，用户已通关满 30 层，门槛上调为 30（必须过30关才 sweep）。
-// 默认 30；可用 --min-floor N 覆盖；--min-floor 0 显式关闭校验（不推荐）。
-const MIN_FLOOR = Math.max(0, Math.min(30, Math.trunc(numArg("--min-floor", 30))));
+// 2026-11-30 用户明确：目标层按 BOSS 分别定，不可一刀切。
+//   Surtr(211000)=30、Hella(211003)=29（均已确认）；Laufey/Jormungandr 未确认 → 拒绝 sweep。
+// 可用 --min-floor N 显式覆盖；--min-floor 0 显式关闭校验（不推荐）。
+const MIN_FLOOR_OVERRIDE = (() => {
+  const i = args.indexOf("--min-floor");
+  if (i < 0 || !Number.isFinite(Number(args[i + 1]))) return null;
+  return Math.max(0, Math.min(30, Math.trunc(Number(args[i + 1]))));
+})();
+function minFloorForBoss(bossId) {
+  if (MIN_FLOOR_OVERRIDE !== null) return MIN_FLOOR_OVERRIDE;
+  if (bossId === 211000) return 30;   // Surtr（2026-11-29 确认）
+  if (bossId === 211003) return 29;   // Hella（2026-11-30 确认）
+  return -1;                          // 未确认 BOSS：一次都不许 sweep
+}
 const FINAL_TRIES = Math.max(1, Math.min(60, Math.trunc(numArg("--final-tries", CFG.finalTries))));
 const FINAL_INTERVAL_MS = Math.max(200, numArg("--final-interval-ms", CFG.finalIntervalMs));
 const MAX_ROUNDS = Math.max(1, Math.min(10, Math.trunc(numArg("--max-rounds", CFG.maxRounds))));
@@ -933,6 +944,12 @@ async function selfTest() {
   ok("演练E 轮数用尽即收敛", E.rounds === 2 && E.success === 0);
   ok("演练E 未决如实保留、未盲目补齐", E.pending.length === 3 && E.submitted === 3);
 
+  // 门槛按 BOSS（2026-11-30）：Surtr 30 / Hella 29 / 其余未确认 => -1 拒绝
+  ok("门槛 Surtr=30", minFloorForBoss(211000) === 30);
+  ok("门槛 Hella=29", minFloorForBoss(211003) === 29);
+  ok("门槛 Laufey 未确认 => -1", minFloorForBoss(211001) === -1);
+  ok("门槛 Jormungandr 未确认 => -1", minFloorForBoss(211002) === -1);
+
   console.log(`\n  self-test: ${pass} passed, ${fail} failed`);
   return fail === 0;
 }
@@ -987,6 +1004,11 @@ async function main() {
   // 每笔 sweep 从 fl=1 累加到 explorer.Floor 逐层抽积分；少一层=每笔少该层积分≈6000+分，
   // 20 笔≈12万~14万分，损失巨大。故提交前必须读到真实 floor >= MIN_FLOOR。
   // 读不到真实 floor（节点故障）时也拒绝——宁可不刷，也不冒虚报风险。
+  const MIN_FLOOR = minFloorForBoss(status.bossId ?? null);
+  if (MIN_FLOOR === -1) {
+    throw new Error(`BOSS ${status.bossId}（${status.bossName || "未知"}）的目标层未确认——拒绝 sweep。`
+      + `已确认：Surtr=30、Hella=29。请用户手动通关后告知层数，或用 --min-floor N 显式指定。`);
+  }
   if (MIN_FLOOR > 0) {
     const real = await getMyRealFloor();
     if (!real) {

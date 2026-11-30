@@ -20,10 +20,19 @@
  *     前提 explorer.Floor == explorer.MaxFloor（当前解锁的层全通关才能解锁下一批）。
  *     门票点 6/11/16/21/26 层 = 爬到 5/10/15/20/25 层后各解锁一次。
  *
- * 目标层数：
- *   · 默认按 BOSS 决定：Surtr(211000)=30，其它三个(Laufey/Jormungandr/Hella)=28。
- *     2026-11-30 AB 新赛季 Surtr：已通关满 30 层，Surtr 目标上调到 30（满层）。
- *   · --floor N 可整体覆盖；--surtr-floor N 单独改 Surtr 目标（默认 30）。
+ * 目标层数（2026-11-30 用户确认，按 BOSS 分别写死，不可一刀切）：
+ *   · Surtr  (211000) = 30  —— 用户已确认可通关 30
+ *   · Hella  (211003) = 29  —— 用户已确认可通关 29（30 打不过）
+ *   · Laufey (211001) / Jormungandr (211002) —— **未确认，脚本直接拒绝运行**
+ *     除非用户当场明确同意并用 --floor N 指定。
+ *   · 已确认的两个 BOSS：没到目标层就一直重试（每笔独立随机种子，同一层可能这次过、下次不过）。
+ *
+ * 安全护栏（2026-11-30 事故后新增，血泪教训）：
+ *   1. --help 只打印用法并退出，绝不进入主流程；
+ *   2. 出现任何未知参数 → 直接报错退出，不按默认值继续跑；
+ *   3. **真实提交必须显式带 --execute**，否则一律 dry-run（只读预览）。
+ *      —— 起因：曾用 `node explore-boss.mjs --help` 想看用法，脚本不认识该参数、
+ *         等价于无参运行，直接真爬了 10 层（花了 22 瓶药水）。
  *
  * 权威数据源（只认链上）：
  *   · 个人 floor/maxFloor/bossId/赛季窗口：Heimdall6
@@ -36,24 +45,28 @@
  * 即使模板来自一笔曾用 NCG 的历史交易也会被改正；日志会醒目标注。绝不花 NCG。
  *
  * 用法：
- *   node explore-boss.mjs --self-test                     纯逻辑自测，不联网
- *   node explore-boss.mjs --dry-run                       联网读链并预览，不提交
- *   node explore-boss.mjs --dry-run --floor 28            预览（指定目标 28 层）
- *   node explore-boss.mjs --floor 28                      实际爬楼到 28 层（Surtr 自动 29）
- *   node explore-boss.mjs --floor 29 --max-attempts 20    指定 29 层、最多 20 笔
- *   node explore-boss.mjs --floor 28 --season 1445        手工指定赛季号
- *   node explore-boss.mjs --floor 28 --no-unlock          禁止解锁（只爬已解锁的层）
+ *   node explore-boss.mjs --help                        只打印用法，不联网、不动链
+ *   node explore-boss.mjs --self-test                   纯逻辑自测，不联网
+ *   node explore-boss.mjs                               默认 dry-run：联网读链并预览，不提交
+ *   node explore-boss.mjs --floor 28                    dry-run 预览（指定目标 28 层）
+ *   node explore-boss.mjs --execute                     **真实爬楼**（目标按 BOSS 自动：Surtr 30 / Hella 29）
+ *   node explore-boss.mjs --execute --floor 29          真实爬楼到 29 层
+ *   node explore-boss.mjs --execute --max-attempts 20   真实爬楼、最多 20 笔
+ *   node explore-boss.mjs --execute --season 1445       手工指定赛季号
+ *   node explore-boss.mjs --execute --no-unlock         禁止解锁（只爬已解锁的层）
  *
  * 参数：
- *   --floor N             目标层数（覆盖按 BOSS 的自动值）
- *   --surtr-floor N       Surtr 目标层数，默认 30
- *   --max-attempts N      最多提交多少笔 explore（防无限重试），默认 15
- *   --gap-ms N            两笔之间的间隔，默认 3000
- *   --final-tries N       单笔终态轮询轮数，默认 12
+ *   --execute            真实提交（不加则一律 dry-run，只读预览）
+ *   --dry-run            显式预览（与默认行为一致；与 --execute 同时出现时以 --dry-run 为准）
+ *   --floor N            目标层数（覆盖按 BOSS 的自动值；未确认 BOSS 必须用它显式指定）
+ *   --surtr-floor N      Surtr 目标层数，默认 30
+ *   --max-attempts N     最多提交多少笔 explore（防无限重试），默认 15
+ *   --gap-ms N           两笔之间的间隔，默认 3000
+ *   --final-tries N      单笔终态轮询轮数，默认 12
  *   --final-interval-ms N 单笔终态轮询间隔，默认 3000
- *   --season N            手工指定赛季号
- *   --no-unlock           禁止提交 unlock_floor（门票相关），只爬当前已解锁层
- *   --dry-run / --self-test / --json
+ *   --season N           手工指定赛季号
+ *   --no-unlock          禁止提交 unlock_floor（门票相关），只爬当前已解锁层
+ *   --self-test / --json
  *
  * 依赖：@planetarium/{account,tx,bencodex,lib9c}（见同目录 package.json）
  */
@@ -102,6 +115,7 @@ const GOLDEN_DUST_ID = 600201;
 const TOTAL_FLOOR = 30;          // Lib9c UnlockFloor.TotalFloor
 const OPENING_FLOOR = 5;         // Lib9c UnlockFloor.OpeningFloor（每次 +5）
 const BOSS_SURTR = 211000;
+const BOSS_HELLA = 211003;
 
 // 赛季号来源白名单（同 sweep：只取严格校验 Season == 当前赛季的 SUCCESS 交易）
 const AB_TYPES = new Set(["sweep_adventure_boss", "explore_adventure_boss", "unlock_floor"]);
@@ -118,10 +132,57 @@ const FALLBACK_UNLOCK_RAW =
 
 // ---------------- 参数 ----------------
 const args = process.argv.slice(2);
-const DRY = args.includes("--dry-run");
+
+// 参数白名单：出现任何未知参数 → 直接报错退出（绝不"静默按无参跑"）
+const BOOL_FLAGS = new Set(["--execute", "--dry-run", "--self-test", "--json", "--no-unlock", "--help", "-h"]);
+const VALUE_FLAGS = new Set(["--floor", "--surtr-floor", "--max-attempts", "--gap-ms",
+  "--final-tries", "--final-interval-ms", "--season"]);
+function findUnknownArg(list) {
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (BOOL_FLAGS.has(a)) continue;
+    if (VALUE_FLAGS.has(a)) {
+      const v = list[i + 1];
+      if (v === undefined || v.startsWith("--")) return a;
+      i++;
+      continue;
+    }
+    return a;
+  }
+  return null;
+}
+function usageText() {
+  return [
+    "9C Adventure Boss 自动爬楼（explore + unlock，门票只用 Golden Dust）",
+    "",
+    "用法：",
+    "  node explore-boss.mjs --help                     打印本说明并退出（不联网）",
+    "  node explore-boss.mjs --self-test                纯逻辑自测（不联网）",
+    "  node explore-boss.mjs [--floor N]                默认 dry-run：读链预览，不提交",
+    "  node explore-boss.mjs --execute [--floor N]      真实爬楼（必须显式 --execute）",
+    "",
+    "目标层（按 BOSS 写死）：Surtr 30 / Hella 29；Laufey、Jormungandr 未确认 → 拒绝运行",
+    "其他参数：--max-attempts N --gap-ms N --season N --no-unlock --json --surtr-floor N",
+  ].join("\n");
+}
+
+// --help / -h：只打印用法，绝不进入主流程（2026-11-30 事故根因）
+if (args.includes("--help") || args.includes("-h")) {
+  console.log(usageText());
+  process.exit(0);
+}
+const UNKNOWN = findUnknownArg(args);
+if (UNKNOWN) {
+  console.error(`未知参数：${UNKNOWN}\n\n${usageText()}`);
+  process.exit(2);
+}
+
 const SELF_TEST = args.includes("--self-test");
 const JSON_OUT = args.includes("--json");
 const NO_UNLOCK = args.includes("--no-unlock");
+// 真实提交必须显式 --execute；--dry-run 优先（同时给时只读）
+const EXECUTE = args.includes("--execute");
+const DRY = !EXECUTE || args.includes("--dry-run");
 const numArg = (flag, def) => {
   const i = args.indexOf(flag);
   return i >= 0 && Number.isFinite(Number(args[i + 1])) ? Number(args[i + 1]) : def;
@@ -404,9 +465,12 @@ async function confirmOne(txId, tries, intervalMs) {
 }
 
 // ---------------- 纯决策（供自测）----------------
+// 目标层按 BOSS 写死（2026-11-30 用户确认）；未确认的 BOSS 返回 null = 拒绝自动尝试
 function computeTargetFloor(bossId, override, surtrFloor) {
   if (override !== null && override > 0) return Math.min(TOTAL_FLOOR, override);
-  return bossId === BOSS_SURTR ? surtrFloor : 28;
+  if (bossId === BOSS_SURTR) return Math.min(TOTAL_FLOOR, surtrFloor);
+  if (bossId === BOSS_HELLA) return 29;
+  return null; // Laufey(211001) / Jormungandr(211002) 等：用户未确认，禁止尝试
 }
 // 根据当前状态决定下一步：done / unlock / explore / error
 function planNext(status, target) {
@@ -489,13 +553,23 @@ async function selfTest() {
   ok("readSeasonFromRaw 解析 explore season=1445", readSeasonFromRaw(FALLBACK_EXPLORE_RAW) === 1445n);
   ok("readSeasonFromRaw 解析 unlock s=1445", readSeasonFromRaw(FALLBACK_UNLOCK_RAW) === 1445n);
 
-  // 目标层数按 BOSS（2026-11-30 起 Surtr 默认上调到 30）
+  // 目标层数按 BOSS（2026-11-30 用户确认：Surtr 30 / Hella 29，其余未确认）
   ok("Surtr 默认 30 层", computeTargetFloor(211000, null, 30) === 30);
   ok("Surtr 实际默认值常量=30", SURTR_FLOOR === 30);
-  ok("Hella 默认 28 层", computeTargetFloor(211003, null, 30) === 28);
-  ok("Laufey 默认 28 层", computeTargetFloor(211001, null, 30) === 28);
+  ok("Hella 默认 29 层", computeTargetFloor(211003, null, 30) === 29);
+  ok("Laufey 未确认 => null（拒绝自动尝试）", computeTargetFloor(211001, null, 30) === null);
+  ok("Jormungandr 未确认 => null", computeTargetFloor(211002, null, 30) === null);
   ok("--floor 覆盖为 29", computeTargetFloor(211003, 29, 30) === 29);
+  ok("未确认 BOSS 用 --floor 显式指定后可跑", computeTargetFloor(211001, 26, 30) === 26);
   ok("目标不超过 30 层", computeTargetFloor(211000, 99, 30) === 30);
+
+  // 参数护栏（2026-11-30 事故后新增）
+  ok("--help 是合法参数", findUnknownArg(["--help"]) === null);
+  ok("--execute 合法", findUnknownArg(["--execute"]) === null);
+  ok("--execute --floor 29 合法", findUnknownArg(["--execute", "--floor", "29"]) === null);
+  ok("未知参数 --helpp 被抓出", findUnknownArg(["--helpp"]) === "--helpp");
+  ok("--floor 缺值被抓出", findUnknownArg(["--floor"]) === "--floor");
+  ok("--floor --execute 视为缺值", findUnknownArg(["--floor", "--execute"]) === "--floor");
 
   // 决策 planNext
   ok("floor>=target => done", planNext({ floor: 28, maxFloor: 30, finished: false }, 28).action === "done");
@@ -528,6 +602,7 @@ async function main() {
 
   log({ level: "info", msg: "9C AB 自动爬楼启动", dryRun: DRY, avatar: CFG.avatarAddress,
     floorOverride: FLOOR_OVERRIDE, surtrFloor: SURTR_FLOOR, maxAttempts: MAX_ATTEMPTS, noUnlock: NO_UNLOCK });
+  if (!DRY) log({ level: "warn", msg: "真实提交模式（--execute）：本次会消耗 AP 药水/Golden Dust" });
 
   // 1) 私钥 & 归属
   if (!CFG.privateKey) throw new Error("缺少 NC_PRIVATE_KEY");
@@ -581,8 +656,14 @@ async function main() {
 
   // 4) 目标层数
   const target = computeTargetFloor(st.bossId, FLOOR_OVERRIDE, SURTR_FLOOR);
+  if (target === null) {
+    log({ level: "error", msg: "该 BOSS 目标层未确认，拒绝自动爬楼（一次都不尝试）",
+      bossId: st.bossId, boss: st.bossName,
+      hint: "已确认：Surtr(211000)=30、Hella(211003)=29。其它 BOSS 需用户明确同意后用 --floor N 指定" });
+    return 2;
+  }
   log({ level: "info", msg: "目标层数", target, boss: st.bossName,
-    rule: FLOOR_OVERRIDE !== null ? "--floor 指定" : (st.bossId === BOSS_SURTR ? "Surtr=29" : "默认=28") });
+    rule: FLOOR_OVERRIDE !== null ? "--floor 指定" : (st.bossId === BOSS_SURTR ? "Surtr=30" : "Hella=29") });
 
   // 5) 模板
   let exTpl = await fetchMineLatestSuccess(TYPE_EXPLORE);

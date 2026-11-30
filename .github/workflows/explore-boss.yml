@@ -8,10 +8,15 @@ name: 9C Adventure Boss 自动爬楼 (Heimdall / explore + unlock)
 #  默认：dry_run = true（只预览、不提交、不消耗 AP / Golden Dust）。
 #        要真跑，取消勾选 dry_run。
 #
-#  目标层数：
-#    · 留空 = 按 BOSS 自动：Surtr(211000)=29，其它三个=28。
-#      依据你的实测：surtr 能到 29，hella 保底 28，其余一般 28 没问题。
-#    · 填数字 = 强制目标层数（1~30）。例如 hella 想冲 29 就填 29。
+#  目标层数（2026-11-30 用户确认，按 BOSS 写死）：
+#    · 留空 = 按 BOSS 自动：Surtr(211000)=30、Hella(211003)=29。
+#    · Laufey(211001) / Jormungandr(211002) 未确认 → 脚本直接拒绝运行，
+#      必须填 floor 显式指定才跑。
+#    · 填数字 = 强制目标层数（1~30）。
+#
+#  安全护栏（2026-11-30 事故后新增）：
+#    · dry_run 取消勾选时会自动带 --execute；不勾也不带 --execute 一律只读预览。
+#    · 脚本内 --help 只打印用法、未知参数直接报错退出。
 #
 #  门票铁律：需要解锁楼层时提交 unlock_floor，脚本强制 u=false = Golden Dust，
 #            绝不用 NCG。你要求「只要下指令爬楼，门票一律 Golden Dust」。
@@ -40,7 +45,7 @@ on:
         type: boolean
         default: true
       floor:
-        description: '目标层数（留空=按BOSS自动 Surtr29/其它28；填数字=强制，1~30）'
+        description: '目标层数（留空=按BOSS自动 Surtr30/Hella29；未确认BOSS必须填；1~30）'
         type: string
         default: ''
       max_attempts:
@@ -116,7 +121,7 @@ jobs:
         run: |
           set -o pipefail
           EXTRA=""
-          if [ "$DRY" = "true" ]; then EXTRA="$EXTRA --dry-run"; fi
+          if [ "$DRY" = "true" ]; then EXTRA="$EXTRA --dry-run"; else EXTRA="$EXTRA --execute"; fi
           case "$FLOOR" in
             ''|*[!0-9]*) : ;;
             *) EXTRA="$EXTRA --floor $FLOOR" ;;
