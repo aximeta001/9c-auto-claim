@@ -170,7 +170,7 @@ const CONFIRM_EACH = args.includes("--confirm-each");
 // 2026-11-24 血泪教训：floor=27 时误做 20 笔 sweep，每笔少拿第28层积分约6000+分，
 // 20 笔共损失约 12万~14万分。用户定下铁律：没冲过目标层绝不 sweep。
 // 2026-11-30 用户明确：目标层按 BOSS 分别定，不可一刀切。
-//   Surtr(211000)=30、Hella(211003)=29（均已确认）；Laufey/Jormungandr 未确认 → 拒绝 sweep。
+//   Surtr(211000)=30、Jormungandr(211002)=30、Hella(211003)=29（均已确认）；Laufey(211001) 未确认 → 拒绝 sweep。
 // 可用 --min-floor N 显式覆盖；--min-floor 0 显式关闭校验（不推荐）。
 const MIN_FLOOR_OVERRIDE = (() => {
   const i = args.indexOf("--min-floor");
@@ -180,6 +180,7 @@ const MIN_FLOOR_OVERRIDE = (() => {
 function minFloorForBoss(bossId) {
   if (MIN_FLOOR_OVERRIDE !== null) return MIN_FLOOR_OVERRIDE;
   if (bossId === 211000) return 30;   // Surtr（2026-11-29 确认）
+  if (bossId === 211002) return 30;   // Jormungandr（2026-11-30 确认，本赛季已通关 30 层）
   if (bossId === 211003) return 29;   // Hella（2026-11-30 确认）
   return -1;                          // 未确认 BOSS：一次都不许 sweep
 }
@@ -948,7 +949,7 @@ async function selfTest() {
   ok("门槛 Surtr=30", minFloorForBoss(211000) === 30);
   ok("门槛 Hella=29", minFloorForBoss(211003) === 29);
   ok("门槛 Laufey 未确认 => -1", minFloorForBoss(211001) === -1);
-  ok("门槛 Jormungandr 未确认 => -1", minFloorForBoss(211002) === -1);
+  ok("门槛 Jormungandr=30", minFloorForBoss(211002) === 30);
 
   console.log(`\n  self-test: ${pass} passed, ${fail} failed`);
   return fail === 0;
