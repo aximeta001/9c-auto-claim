@@ -8,6 +8,17 @@ name: 9C Adventure Boss 一键 Sweep (Heimdall)
 #  默认：dry_run = true（只预览、不提交、不消耗 AP 药水）。
 #        要真跑，取消勾选 dry_run。次数默认 10，可改 1~50。
 #
+#  执行策略（2026-11-16 起改为「批量模式」，AB 专用）：
+#    · AB 是可重复执行、失败可事后补齐的操作，不像日常/巡逻奖励那样
+#      「一次机会、重复领取就浪费」，因此不逐笔等链上终态。
+#    · 连续提交 N 笔：整批取一次 nextTxNonce，之后本地严格 +1 递增，
+#      笔间只留 gap_ms（默认 2000ms，略大于单笔提交耗时），不等确认。
+#    · 全部提交完做一次「总复核」：并行轮询所有 txId 的终态（只认
+#      SUCCESS/FAILURE/INVALID），跨节点防「伪 INVALID」误判。
+#    · 数够不够：不足目标次数则按差额自动补齐，最多 max_rounds 轮。
+#    · 需要回退到旧的「每笔等终态」时，勾上 confirm_each。
+#    · 日常/巡逻奖励链(claim.yml / claim.mjs)不受影响，仍是逐笔复核。
+#
 #  为什么不用判断 BOSS：sweep_adventure_boss 交易里没有 bossId 字段，
 #  4 个 BOSS 的 sweep_ap 全是 1，BOSS 由链上当前赛季决定，操作完全一样。
 #  脚本只把「赛季号 s」动态改成链上当前值（从本赛季窗口内 SUCCESS 的交易解析）。
@@ -17,8 +28,7 @@ name: 9C Adventure Boss 一键 Sweep (Heimdall)
 #    · 保证当前赛季进行中、AP 药水够（每笔消耗 = 已通关层数 × 1 瓶）
 #
 #  私钥：与另外两条链共用同一份 keystore Secrets；仅在 runner 内临时解密，
-#        job 结束即销毁。三条链都动态取 nextTxNonce，撞上的概率很低；
-#        万一撞上，那一笔 FAILURE 不扣药水，脚本会停下并如实报告，重跑即可。
+#        job 结束即销毁。FAILURE/INVALID 回滚不扣药水，总复核后按差额补齐。
 # ═══════════════════════════════════════════════════════════════════════════
 
 on:
@@ -34,6 +44,14 @@ on:
         default: '10'
       season:
         description: '可选：手工指定赛季号（留空 = 自动从链上解析；刚跨赛季解析不到时才填）'
+        type: string
+        default: ''
+      confirm_each:
+        description: '默认关闭：勾选后回退到「每笔等链上终态」的旧模式（排查/保守时用，会更慢）'
+        type: boolean
+        default: false
+      gap_ms:
+        description: '批量模式笔间间隔毫秒（留空 = 2000，应略大于单笔提交耗时）'
         type: string
         default: ''
 
@@ -87,6 +105,8 @@ jobs:
           DRY: ${{ inputs.dry_run }}
           TIMES: ${{ inputs.times }}
           SEASON: ${{ inputs.season }}
+          CONFIRM_EACH: ${{ inputs.confirm_each }}
+          GAP_MS: ${{ inputs.gap_ms }}
         run: |
           set -o pipefail
           EXTRA=""
@@ -98,6 +118,11 @@ jobs:
           case "$SEASON" in
             ''|*[!0-9]*) : ;;
             *) EXTRA="$EXTRA --season $SEASON" ;;
+          esac
+          if [ "$CONFIRM_EACH" = "true" ]; then EXTRA="$EXTRA --confirm-each"; fi
+          case "$GAP_MS" in
+            ''|*[!0-9]*) : ;;
+            *) EXTRA="$EXTRA --gap-ms $GAP_MS" ;;
           esac
           echo "运行参数:$EXTRA"
           node sweep-boss.mjs $EXTRA 2>&1 | tee "$RUNNER_TEMP/sweep.log"
