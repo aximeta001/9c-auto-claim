@@ -112,6 +112,7 @@ const TYPE_EXPLORE = "explore_adventure_boss";
 const TYPE_UNLOCK = "unlock_floor";
 const AP_STONE_ID = 500000;
 const GOLDEN_DUST_ID = 600201;
+const EXPLORE_AP = 2;            // AdventureBossSheet.explore_ap，全 BOSS 均为 2（每层挑战消耗 AP 瓶数）
 const TOTAL_FLOOR = 30;          // Lib9c UnlockFloor.TotalFloor
 const OPENING_FLOOR = 5;         // Lib9c UnlockFloor.OpeningFloor（每次 +5）
 const BOSS_SURTR = 211000;
@@ -492,6 +493,19 @@ function explainFailure(r) {
   if (/ValidateEquipments|ValidateCostume|ItemRequirement|FailedLoadState/i.test(names)) return "装备/符文校验失败，请先在游戏里手工挑战一次刷新模板";
   return names || "链上判定失败（无异常名）";
 }
+// 单笔 explore 的挑战推断（纯函数，供自测）：返回本次尝试的层区间、失败层、AP 消耗。
+// before/after 形如 {floor, maxFloor}。失败层 = after.floor<after.maxFloor ? after.floor+1 : null；
+// 尝试区间 = [before.floor+1, 失败层或 after.maxFloor]；每层扣 EXPLORE_AP 瓶。
+function analyzeExploreAttempt(before, after, exploreAp) {
+  const bf = before.floor, af = after.floor, am = after.maxFloor;
+  const failedFloor = af < am ? af + 1 : null;
+  const lastTried = failedFloor !== null ? failedFloor : am;
+  const firstTried = bf + 1;
+  const layersTried = Math.max(0, lastTried - bf);
+  const floors = [];
+  for (let fl = firstTried; fl <= lastTried; fl++) floors.push(fl);
+  return { firstTried, lastTried, failedFloor, layersTried, floors, apCost: layersTried * exploreAp };
+}
 
 // ---------------- 自测（纯逻辑，不联网）----------------
 async function selfTest() {
@@ -588,6 +602,20 @@ async function selfTest() {
 
   // 参数边界
   ok("MAX_ATTEMPTS 在 1..60", MAX_ATTEMPTS >= 1 && MAX_ATTEMPTS <= 60);
+
+  // 挑战推断（失败层 / AP）—— 用本次赛季1477真实数据做回归
+  {
+    const a = analyzeExploreAttempt({ floor: 0, maxFloor: 5 }, { floor: 5, maxFloor: 5 }, 2);
+    ok("清到上限无失败层", a.failedFloor === null && a.layersTried === 5 && a.apCost === 10);
+    const b = analyzeExploreAttempt({ floor: 25, maxFloor: 30 }, { floor: 28, maxFloor: 30 }, 2);
+    ok("29层失败推断", b.failedFloor === 29 && b.layersTried === 4 && b.apCost === 8 &&
+      JSON.stringify(b.floors) === JSON.stringify([26, 27, 28, 29]));
+    const c = analyzeExploreAttempt({ floor: 28, maxFloor: 30 }, { floor: 29, maxFloor: 30 }, 2);
+    ok("30层失败推断(目标29仍会试)", c.failedFloor === 30 && c.layersTried === 2 && c.apCost === 4);
+    // floor 原地不动：首层即失败
+    const d = analyzeExploreAttempt({ floor: 10, maxFloor: 15 }, { floor: 10, maxFloor: 15 }, 2);
+    ok("首层失败 floor不变", d.failedFloor === 11 && d.layersTried === 1 && d.apCost === 2);
+  }
 
   console.log(`\n  self-test: ${pass} passed, ${fail} failed`);
   return fail === 0;
@@ -695,6 +723,14 @@ async function main() {
   // 6) 实际爬楼循环
   let attempts = 0, unlocks = 0, explores = 0;
   const timeline = [];
+  // 挑战统计（2026-12-03 用户要求：记录每层被挑战次数 / 失败层，核对 AP 瓶数）
+  // 机制：一笔 explore 从 before.floor+1 逐层打到 maxFloor 或首个失败层；
+  //   - 每层扣 exploreAp=2 瓶（赫拉 211003 的 ExploreAp=2，AdventureBossSheet），失败也扣、不退款；
+  //   - 战斗失败时 floor 停在失败层的前一层（else -> break），故 after.floor<after.maxFloor 时
+  //     失败层 = after.floor+1，且该失败层本次也被尝试/扣了 AP。
+  const challengeCounts = new Map();   // floor -> 累计挑战次数（含失败那次）
+  const failRecords = [];              // { floor, attempt } 每次失败一条
+  const apStart = st.usedApPotion;     // 爬楼前链上 AP 消耗基线
   while (attempts < MAX_ATTEMPTS) {
     st = await getMySeasonStatus();               // 每轮重读链上，判定是否真推进
     const step = planNext(st, target);
@@ -768,16 +804,57 @@ async function main() {
     log({ level: "info", msg: "交易成功，链上状态", kind: isUnlock ? "unlock" : "explore",
       before, after: after || "读取失败" });
 
+    // 挑战统计：仅 explore 会产生逐层挑战与 AP 消耗；unlock 只是解锁，跳过。
+    if (!isUnlock && after) {
+      const info = analyzeExploreAttempt(before, after, EXPLORE_AP);
+      if (info.layersTried > 0) {
+        for (const fl of info.floors) {
+          challengeCounts.set(fl, (challengeCounts.get(fl) || 0) + 1);
+        }
+        if (info.failedFloor !== null) {
+          failRecords.push({ floor: info.failedFloor, attempt: explores });
+        }
+        log({ level: "info", msg: "本笔挑战统计",
+          floors: `${info.firstTried}~${info.lastTried}`, layersTried: info.layersTried,
+          failedFloor: info.failedFloor ?? "无（清到上限）", apCost: info.apCost });
+      }
+    }
+
     if (attempts < MAX_ATTEMPTS) await sleep(GAP_MS);
   }
 
   st = await getMySeasonStatus();
   const reached = st.floor >= target;
+
+  // 失败层 = 挑战次数 >= 2 的层（同层重试说明上一次失败）；按层汇总失败次数与挑战次数
+  const failedSummary = [...challengeCounts.entries()]
+    .filter(([, count]) => count >= 2)
+    .map(([floor, count]) => ({
+      floor,
+      challenges: count,
+      failures: failRecords.filter((r) => r.floor === floor).length,
+    }))
+    .sort((a, b) => a.floor - b.floor);
+  const apPredicted = [...challengeCounts.values()].reduce((s, c) => s + c, 0) * EXPLORE_AP;
+  const apActual = st.usedApPotion - apStart;
+
   log({ level: reached ? "info" : "warn", msg: "爬楼结束",
     floor: st.floor, maxFloor: st.maxFloor, target, reached,
     attempts, explores, unlocks, season: Number(season) });
+  log({ level: "info", msg: "挑战统计（失败层 / AP 对账）",
+    failedFloors: failedSummary,
+    apPredicted, apActual, apMatch: apPredicted === apActual,
+    apStart, apEnd: st.usedApPotion });
   console.log(JSON.stringify({ summary: true, reached, floor: st.floor, maxFloor: st.maxFloor,
-    target, bossId: st.bossId, season: Number(season), attempts, explores, unlocks, timeline }, null, 2));
+    target, bossId: st.bossId, season: Number(season), attempts, explores, unlocks,
+    challengeStats: {
+      exploreApPerFloor: EXPLORE_AP,
+      challengeCounts: Object.fromEntries([...challengeCounts.entries()].sort((a, b) => a[0] - b[0])),
+      failedFloors: failedSummary,
+      failRecords,
+      apPredicted, apActual, apMatch: apPredicted === apActual, apStart, apEnd: st.usedApPotion,
+    },
+    timeline }, null, 2));
   return reached ? 0 : 3;
 }
 
