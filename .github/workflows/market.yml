@@ -1,4 +1,4 @@
-name: 9C 市场扫货 (Heimdall / Stun Rune + Valkyrie + Draupnir + 符文四件套 + 奥丁四件套)
+name: 9C 市场扫货 (Heimdall / Stun Rune + Valkyrie + Draupnir + 符文四件套 + 奥丁四件套 + 时装G6~9)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 独立链：与 claim.yml 领奖链完全隔离、互不干扰（各自独立 concurrency 组）。
@@ -32,6 +32,12 @@ name: 9C 市场扫货 (Heimdall / Stun Rune + Valkyrie + Draupnir + 符文四件
 #          旧四件不写则回落组默认 5 minor。10031 奥丁·虚弱是降敌 debuff，不在列。
 #          实测 2026-11-29：ORDER 最低 0.9（0 单达标）、WORD 最低 0.5（1 单）、
 #          CREATOR/MIMIR 最低 0.5（0 单 <= 0.2）——按用户决定不改价，耐心等挂单。
+#        · 高等级时装（2026-12-11 上线，第五目标，全部品类默认开启）：
+#          26 件 FullCostume 白名单（G6:7/G7:13/G8:4/G9:2），按 itemId 精确匹配，
+#          排除周年款 40100042/43/59。分级单价上限 G6<=1 / G7<=15 / G8<=120 / G9<=480 NCG。
+#          停止条件（脚本只买不合成）：链上 G9 当量 = n9 + n8/4 + n7/32 + n6/352 >= 2 即停；
+#          已持有的 G9 不计入净增。合成链（链上实时表）：G6→G7 需11、G7→G8 需8、G8→G9 需4，均100%。
+#          关闭用 --no-costume；封顶用 --costume-spend-cap-ncg（默认0=不封顶）。
 #  接力：预算耗尽后脚本正常退出，最后一个 step 用 workflow_dispatch 触发
 #        下一个常驻 job（GITHUB_TOKEN 是防递归规则的例外）。
 #  重燃：schedule 每 10 分钟错峰（与领奖链 4,14,24... 错开到 9,19,29...），
@@ -61,11 +67,11 @@ permissions:
   actions: write      # 接力 step 调用 workflow_dispatch REST API 必需
 
 concurrency:
-  # 组名带 -v4：2026-11-29 加僵尸挂单拉黑后由 `-v3` 更名而来（v3 见奥丁四件套）。
+  # 组名带 -v5：2026-12-11 时装扫货上线后由 `-v4` 更名而来（v4 见上方目标说明）。
   # 并发组在 run 启动瞬间锁定，改组名即可让新代码立刻在另一组起跑，不必等
   # 旧 job 跑满 5.5h 交棒，也不必取消正在值守的 job（PAT 无 actions:write）。
-  # 旧 job 结束时它 dispatch 的接力 run 读本文件，自动落入 v4 组串行接管。
-  group: 9c-market-buy-v4       # 独立组：绝不与 claim.yml 的 9c-auto-claim 共用
+  # 旧 job 结束时它 dispatch 的接力 run 读本文件，自动落入 v5 组串行接管。
+  group: 9c-market-buy-v5       # 独立组：绝不与 claim.yml 的 9c-auto-claim 共用
   cancel-in-progress: false      # 绝不能取消正在值守的 job
 
 jobs:

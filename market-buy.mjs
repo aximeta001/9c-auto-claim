@@ -43,6 +43,15 @@
  *   --valk-spend-cap-ncg 500                               # 装备总花费封顶 NCG（默认 500）
  *   --valk-min-level 3                                     # 装备最低强化等级（默认 3）
  *
+ * 【第五目标：高等级时装（2026-12-11 新增）】
+ *   - 26 件指定 FullCostume 白名单（G6:7 / G7:13 / G8:4 / G9:2），itemId 精确匹配，
+ *     排除周年款 40100042/43/59（源码列为不可合成材料）。
+ *   - 分级单价上限：G6<=1 / G7<=15 / G8<=120 / G9<=480 NCG（--costume-price-6/7/8/9 覆盖）。
+ *   - 停止条件（按链上总持仓，脚本只买不合成）：每轮读 avatar.inventory.costumes，
+ *     G9 当量 = n9 + n8/4 + n7/32 + n6/352 >= 2 即停买时装（--costume-target-g9 覆盖）。
+ *     合成链（链上实时表）：G6→G7 需11件、G7→G8 需8件、G8→G9 需4件，均100%成功。
+ *     --no-costume 关闭；--costume-spend-cap-ncg N 设时装总花费封顶（默认0=不封顶）。
+ *
  * 依赖：@planetarium/{account,tx,bencodex,lib9c}（见同目录 package.json）
  */
 
@@ -218,6 +227,68 @@ const VALK_ORDER = strArg("--valk-order", "level_desc");
 const VALK_FETCH_TIMEOUT_MS = Math.max(5000, Math.trunc(numArg("--valk-fetch-timeout-ms", 25000)));
 const VALK_FETCH_RETRIES = Math.max(1, Math.min(6, Math.trunc(numArg("--valk-fetch-retries", 3))));
 const VALK_FETCH_BUDGET_MS = Math.max(30000, numArg("--valk-fetch-budget-seconds", 150)) * 1000;
+
+// ---------------- 第四目标：高等级时装扫货（2026-12-11 新增） ----------------
+// 目标：按 grade 定价扫指定时装白名单（FullCostume，市场 subType=1），攒够材料合成
+// 2 件 grade9。用户明确「脚本只买不合成，合成由人在游戏内做；停止按链上总持仓」。
+//
+// 白名单（用户 2026-12-11 逐件确认，共 26 件）：
+//   G6×7 / G7×13 / G8×4（只取 40100057/58/60/61，其余 3rd Champion 与 TBD/Ivaldi 空壳排除）
+//   / G9×2（40100068/69，TBD 但属性真实，合成 G8→G9 的唯一产出）
+//   周年款 40100042/43/59 全部排除 —— 与 lib9c Synthesize.InvalidMaterialItemId 一致，
+//   这些周年款连合成材料都不能当。用精确 itemId 白名单匹配，绝不用名字模糊搜索。
+//
+// 分级单价上限（NCG 整数，市场 price 即整数 NCG；含边界）：
+//   G6<=1 / G7<=15 / G8<=120 / G9<=480。可用 --costume-price-6/7/8/9 覆盖。
+//
+// 停止条件（按链上总持仓，daemon 重启安全）：每轮读 avatar.inventory.costumes，
+//   折算 G9 当量 = n9 + n8/4 + n7/32 + n6/352  >= 2 即停买时装。
+//   合成链（链上实时 SynthesizeSheet，2026-12-11 校验）：FullCostume
+//   G6→G7 需11件、G7→G8 需8件、G8→G9 需4件，成功率10000(100%)。
+//   故 1 G9 = 4 G8 = 32 G7 = 352 G6。折算只是「够不够」判据，不强制混合比例。
+//   已持有 G9 直接计入（当前账号已有 1 件 40100069），不重复买已满的目标。
+const ENABLE_COSTUME = !args.includes("--no-costume");
+const COSTUME_WHITELIST = [
+  // grade 6（7 件）
+  { id: 40100031, grade: 6 }, { id: 40100032, grade: 6 }, { id: 40100033, grade: 6 },
+  { id: 40100035, grade: 6 }, { id: 40100039, grade: 6 }, { id: 40100040, grade: 6 },
+  { id: 40100041, grade: 6 },
+  // grade 7（13 件）
+  { id: 40100044, grade: 7 }, { id: 40100045, grade: 7 }, { id: 40100046, grade: 7 },
+  { id: 40100047, grade: 7 }, { id: 40100048, grade: 7 }, { id: 40100049, grade: 7 },
+  { id: 40100050, grade: 7 }, { id: 40100051, grade: 7 }, { id: 40100052, grade: 7 },
+  { id: 40100053, grade: 7 }, { id: 40100054, grade: 7 }, { id: 40100055, grade: 7 },
+  { id: 40100056, grade: 7 },
+  // grade 8（只取前 4 项）
+  { id: 40100057, grade: 8 }, { id: 40100058, grade: 8 },
+  { id: 40100060, grade: 8 }, { id: 40100061, grade: 8 },
+  // grade 9（2 件）
+  { id: 40100068, grade: 9 }, { id: 40100069, grade: 9 },
+];
+const COSTUME_ID_MAP = new Map(COSTUME_WHITELIST.map((x) => [x.id, x.grade]));
+// 合成链系数（链上实时表）：合成 g→g+1 所需件数；1 件 G9 的等价分母
+const COSTUME_SYNTH = { 6: 11, 7: 8, 8: 4 };          // g 件材料 → 1 件 g+1
+const COSTUME_EQUIV = {
+  6: 1 / (COSTUME_SYNTH[8] * COSTUME_SYNTH[7] * COSTUME_SYNTH[6]), // 1/352
+  7: 1 / (COSTUME_SYNTH[8] * COSTUME_SYNTH[7]),                    // 1/32
+  8: 1 / COSTUME_SYNTH[8],                                         // 1/4
+  9: 1,                                                            // 直接 1 件
+};
+const COSTUME_PRICE = {
+  6: Math.max(0, numArg("--costume-price-6", 1)),
+  7: Math.max(0, numArg("--costume-price-7", 15)),
+  8: Math.max(0, numArg("--costume-price-8", 120)),
+  9: Math.max(0, numArg("--costume-price-9", 480)),
+};
+// 目标：净新增 G9 当量达到该值即停止买时装（默认 2 件）
+const COSTUME_TARGET_G9 = Math.max(0, numArg("--costume-target-g9", 2));
+// 基线：已持有的 G9 件数，不计入目标（用户已持有 1 件 40100069，明确"不算"）
+// 用链上持仓 G9 数减去基线，得净新增；跨重启安全（基线固定，不依赖本地状态）。
+const COSTUME_BASELINE_G9 = Math.max(0, Math.trunc(numArg("--costume-baseline-g9", 1)));
+// 每轮拉取多少条时装挂单本地筛白名单（price_asc 让最便宜排前）
+const COSTUME_LISTING_LIMIT = Math.max(50, Math.trunc(numArg("--costume-listing-limit", 1000)));
+// 时装扫货总花费封顶 NCG（本次运行累计；0=不封顶，仅靠持仓停止条件约束）
+const COSTUME_SPEND_CAP_NCG = Math.max(0, numArg("--costume-spend-cap-ncg", 0));
 
 // ---------------- buy_product3 FAV 版字节模板 ----------------
 // 来源：链上真实 SUCCESS 交易 block 11755327 的 buy_product3 action（买
@@ -509,6 +580,108 @@ function buildValkyrieBuyAction(items, buyerAvatarBuf, actionIdBuf) {
   ]);
 }
 
+// ---------------- 高等级时装：身份判定 / 候选筛选 / 持仓 / 停止条件 ----------------
+// 单条挂单是否为「目标时装」：itemId 命中白名单 + grade 与白名单一致 + 单价<=该 grade 上限
+// + 字段齐全。市场 subType=1(FullCostume)，本地只用 itemId 精确匹配，不认名字。
+function isCostumeListing(p) {
+  if (!p || typeof p !== "object") return false;
+  const id = Number(p.itemId);
+  const g = COSTUME_ID_MAP.get(id);
+  if (g === undefined) return false;                              // 不在 26 件白名单
+  if (p.grade !== g) return false;                                // 挂单 grade 必须与白名单一致
+  if (!Number.isInteger(p.price) || p.price < 0 || p.price > COSTUME_PRICE[g]) return false;
+  if (p.exist === false || p.legacy === true) return false;
+  if (typeof p.productId !== "string" || typeof p.tradableId !== "string") return false;
+  if (typeof p.sellerAgentAddress !== "string" || typeof p.sellerAvatarAddress !== "string") return false;
+  return true;
+}
+
+// 筛候选，统一结构，按单价升序（先买最便宜）。附带 grade / 当量，供停止条件用。
+function selectCostumeCandidates(listings) {
+  const out = [];
+  for (const p of listings || []) {
+    if (!isCostumeListing(p)) continue;
+    const g = COSTUME_ID_MAP.get(Number(p.itemId));
+    out.push({
+      kind: "costume",
+      itemId: Number(p.itemId),
+      grade: g,
+      equiv: COSTUME_EQUIV[g],
+      priceNcg: p.price,
+      productId: p.productId,
+      tradableId: p.tradableId,
+      itemSubType: "FullCostume",          // NonFungible buy action 用枚举名字符串
+      sellerAgentAddress: p.sellerAgentAddress,
+      sellerAvatarAddress: p.sellerAvatarAddress,
+      registeredBlockIndex: p.registeredBlockIndex ?? null,
+    });
+  }
+  out.sort((a, b) => (a.priceNcg - b.priceNcg) || (a.grade - b.grade));
+  return out;
+}
+
+// 读链上 avatar 背包时装持仓，按 grade 统计；读不到返回 null（调用方保守：本轮不买）。
+// 只统计目标白名单内的 itemId（其余时装如称号/低级款不参与合成当量）。
+async function getCostumeHoldings() {
+  const q = `query($a:Address!){ stateQuery { avatar(avatarAddress:$a){ inventory { costumes { id grade } } } } }`;
+  const d = await gqlRpc(q, { a: CFG.avatarAddress });
+  const cs = d.data?.stateQuery?.avatar?.inventory?.costumes;
+  if (!Array.isArray(cs)) return null;
+  const byGrade = { 6: 0, 7: 0, 8: 0, 9: 0 };
+  const byId = {};
+  for (const c of cs) {
+    const id = Number(c.id);
+    const g = COSTUME_ID_MAP.get(id);
+    if (g === undefined) continue;
+    byGrade[g] += 1;
+    byId[id] = (byId[id] || 0) + 1;
+  }
+  return { byGrade, byId, total: cs.length };
+}
+
+// 折算净新增 G9 当量：存量 G9 扣掉基线（用户已持有那件不算），再加材料折算。
+// = max(0, n9 - baseline) + n8/4 + n7/32 + n6/352
+function costumeEquiv(byGrade, baseline = COSTUME_BASELINE_G9) {
+  const new9 = Math.max(0, (byGrade[9] || 0) - baseline);
+  return new9 * COSTUME_EQUIV[9]
+       + (byGrade[8] || 0) * COSTUME_EQUIV[8]
+       + (byGrade[7] || 0) * COSTUME_EQUIV[7]
+       + (byGrade[6] || 0) * COSTUME_EQUIV[6];
+}
+
+// 规划本次买入：候选按单价升序逐件累加当量，达到目标即停；受总花费封顶约束。
+// 注意：这里只做「买够当量」的规划，合成由人手动完成；daemon 每轮重读链上持仓，
+// 已达目标即不再买，跨重启/接力安全，不会重复买。
+function planCostumePurchase(candidates, holdings, opts = {}) {
+  const target = opts.target ?? COSTUME_TARGET_G9;
+  const capNcg = opts.spendCapNcg ?? COSTUME_SPEND_CAP_NCG; // 0=不封顶
+  const held = holdings?.byGrade || { 6: 0, 7: 0, 8: 0, 9: 0 };
+  const equivBefore = costumeEquiv(held);
+  const need = Math.max(0, target - equivBefore);
+  const picks = [];
+  let equiv = equivBefore;
+  let spend = 0;
+  const virtual = { ...held };
+  for (const c of candidates || []) {
+    if (equiv >= target - 1e-9) break;
+    if (capNcg > 0 && spend + c.priceNcg > capNcg) continue;
+    picks.push(c);
+    spend += c.priceNcg;
+    equiv += c.equiv;
+    virtual[c.grade] = (virtual[c.grade] || 0) + 1;
+  }
+  return {
+    picks,
+    count: picks.length,
+    spendNcg: spend,
+    equivBefore,
+    equivAfter: equiv,
+    need,
+    reached: equiv >= target - 1e-9,
+    heldAfter: virtual,
+  };
+}
+
 // ---------------- 挂单来源：9CAPI（ticker 精确过滤，全量） ----------------
 // GET /marketProviderHeimdall/Market/products/fav?tickers=RUNESTONE_STUN_ADVENTURE
 // 返回 { fungibleAssetValueProducts: [...] }，每条带 productId / seller / price /
@@ -572,6 +745,42 @@ async function fetchValkyrieListings() {
   return { byPart, rawCount, errors };
 }
 
+// 时装挂单来源：9CAPI 物品接口 subType=1(FullCostume)。
+// 【2026-12-11 关键修复】不能用全市场 price_asc 拉前 N 条再本地筛——市场里有 6000+
+// 条 grade3 的 1NCG 时装，把 grade6/7/8/9 目标单全挤到窗口外（实测前1000条0命中），
+// 导致达标单漏买（与 11-17 Valkyrie cp_desc 踩的坑同源）。
+// 接口支持单个 itemIds=<id> 精确过滤（多 id 逗号分隔会 422），故按白名单 26 个 id
+// 逐个拉取再合并，每个 id 返回其全部挂单（实测 40100031 返回 408 条、最低 1NCG）。
+// 并发分批（每批 6 个）控制请求数；单个 id 失败只记 error，不影响其它 id。
+async function fetchCostumeListings() {
+  const ids = COSTUME_WHITELIST.map((x) => x.id);
+  const out = [];
+  const errors = [];
+  const BATCH = 6;
+  for (let s = 0; s < ids.length; s += BATCH) {
+    const slice = ids.slice(s, s + BATCH);
+    const results = await Promise.all(slice.map(async (iid) => {
+      const url = `${CFG.api9c}/marketProviderHeimdall/Market/products/items/1` +
+        `?itemIds=${iid}&limit=${COSTUME_LISTING_LIMIT}&offset=0&order=price_asc`;
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), VALK_FETCH_TIMEOUT_MS);
+      try {
+        const r = await fetch(url, { signal: ctrl.signal, headers: { "User-Agent": "9c-market-buy/1.0" } });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const j = await r.json();
+        return { ok: true, arr: Array.isArray(j?.itemProducts) ? j.itemProducts : [] };
+      } catch (e) {
+        return { ok: false, err: `${iid}:${String(e.message).slice(0, 50)}` };
+      } finally { clearTimeout(t); }
+    }));
+    for (const r of results) {
+      if (r.ok) out.push(...r.arr);
+      else errors.push(r.err);
+    }
+  }
+  return { listings: out, rawCount: out.length, errors };
+}
+
 // ---------------- 链上状态读取 / 提交前复核（只认链上） ----------------
 async function getTip() {
   const d = await gqlRpc("{ nodeStatus { tip { index } genesis { hash } } }");
@@ -620,6 +829,33 @@ async function verifyListingOnchain(c) {
     return { skip: false, verified: true, assetTicker, onchainPrice };
   } catch (e) {
     // 索引/网络异常同样不能误杀
+    return { skip: false, reason: `verify_error_let_chain_decide:${String(e.message).slice(0, 80)}` };
+  }
+}
+
+// NonFungible 挂单链上复核（时装/装备共用）：product(productId) 查 itemId + price + productType。
+// 与 FAV 版同样「只拦明确不符、查不到放行让链上决定」，绝不因索引滞后误杀。
+async function verifyNftListingOnchain(c) {
+  const q = `query($id:UUID!){ product(productId:$id){ productId productType
+    price { quantity ticker } sellerAvatarAddress sellerAgentAddress
+    ... on ItemProduct { itemId itemSubType } } }`;
+  try {
+    const d = await gql(CFG.mimir, q, { id: c.productId });
+    const p = d.data?.product;
+    if (!p || d.errors) return { skip: false, reason: "not_indexed_let_chain_decide" };
+    if (p.productType && !/NonFungible|Item/i.test(String(p.productType)))
+      return { skip: true, reason: `productType=${p.productType}` };
+    const onchainPrice = Number(p.price?.quantity);
+    if (Number.isFinite(onchainPrice) && onchainPrice !== c.priceNcg)
+      return { skip: true, reason: `price_changed onchain=${onchainPrice} listing=${c.priceNcg}` };
+    const onchainItemId = Number(p.itemId);
+    if (Number.isFinite(onchainItemId) && onchainItemId > 0 && onchainItemId !== c.itemId)
+      return { skip: true, reason: `itemId_changed onchain=${onchainItemId} listing=${c.itemId}` };
+    if (p.sellerAgentAddress && c.sellerAgentAddress &&
+        p.sellerAgentAddress.replace(/^0x/i, "").toLowerCase() !== c.sellerAgentAddress.replace(/^0x/i, "").toLowerCase())
+      return { skip: true, reason: "seller_agent_changed" };
+    return { skip: false, verified: true, onchainPrice, onchainItemId };
+  } catch (e) {
     return { skip: false, reason: `verify_error_let_chain_decide:${String(e.message).slice(0, 80)}` };
   }
 }
@@ -828,19 +1064,66 @@ async function scanAndBuy(ctx, opts = {}) {
     level: c.level, priceNcg: c.priceNcg,
   }));
 
+  // ---- 高等级时装挂单（第五目标）：读链上持仓 → 算停止条件 → 只买缺口 ----
+  let costumePicks = [];
+  let costumeInfo = null;
+  if (ENABLE_COSTUME) {
+    try {
+      let listings = [], raw = 0, ferr = [];
+      if (opts.simulatedCostumeListings) {
+        listings = opts.simulatedCostumeListings; raw = listings.length;
+      } else if (!opts.simulatedListings) {
+        const cf = await fetchCostumeListings();
+        listings = cf.listings; raw = cf.rawCount; ferr = cf.errors;
+      }
+      const cands = selectCostumeCandidates(listings);
+      // 持仓：dry-run 可用 opts.costumeHoldings 注入；否则读链上。读不到→保守不买。
+      let holdings = null, holdErr = null;
+      if (opts.costumeHoldings != null) holdings = opts.costumeHoldings;
+      else if (!opts.simulatedListings) {
+        try { holdings = await getCostumeHoldings(); }
+        catch (e) { holdErr = String(e.message).slice(0, 80); }
+      }
+      let plan = { picks: [], count: 0, spendNcg: 0, equivBefore: null, equivAfter: null, need: null, reached: false, heldAfter: null };
+      if (holdings != null) plan = planCostumePurchase(cands, holdings);
+      costumePicks = plan.picks;
+      costumeInfo = {
+        enabled: true, targetG9: COSTUME_TARGET_G9, baselineG9: COSTUME_BASELINE_G9,
+        priceCaps: COSTUME_PRICE, spendCapNcg: COSTUME_SPEND_CAP_NCG,
+        holdings, holdingError: holdErr, fetchErrors: ferr,
+        rawCount: raw, candidateCount: cands.length,
+        equivBefore: plan.equivBefore, equivAfter: plan.equivAfter,
+        need: plan.need, reached: plan.reached, heldAfter: plan.heldAfter,
+        planCount: plan.count, planSpendNcg: plan.spendNcg,
+        candidates: cands.map((c) => ({ itemId: c.itemId, grade: c.grade, priceNcg: c.priceNcg, equiv: c.equiv, productId: c.productId })),
+      };
+      round.costume = costumeInfo;
+      if (holdings == null && !opts.simulatedListings && !opts.simulatedCostumeListings)
+        log({ level: "warn", msg: "时装持仓读取失败，本轮不买时装（保守）", detail: holdErr });
+      if (plan.reached)
+        log({ level: "info", msg: `时装已达标：G9 当量 ${plan.equivBefore?.toFixed(4)} >= ${COSTUME_TARGET_G9}，停止买入`, holdings });
+    } catch (e) {
+      costumeInfo = { enabled: true, error: String(e.message).slice(0, 120), planCount: 0 };
+      round.costume = costumeInfo;
+      log({ level: "warn", msg: "时装本轮扫描失败，跳过（不影响其它目标）", detail: costumeInfo.error });
+    }
+  }
+
   const allCandidates = [
     ...favCandidates.map((c) => ({ ...c, kind: "fav" })),
     ...draupPicks.map((c) => ({ ...c, kind: "draupnir" })),
     ...runeGroupPicks,
     ...valkCandidates.map((c) => ({ ...c, kind: "valkyrie" })),
+    ...costumePicks,
   ];
   round.candidateCount = allCandidates.length;
   round.candidates = allCandidates.map((c) => ({
     kind: c.kind, productId: c.productId,
-    unitPrice: c.kind === "valkyrie" ? c.priceNcg : c.unitPrice,
+    unitPrice: (c.kind === "valkyrie" || c.kind === "costume") ? c.priceNcg : c.unitPrice,
     priceNcg: c.priceNcg,
-    quantity: c.kind === "valkyrie" ? 1 : c.quantity,
-    ticker: c.kind === "valkyrie" ? c.partKey : c.ticker,
+    quantity: (c.kind === "valkyrie" || c.kind === "costume") ? 1 : c.quantity,
+    ticker: (c.kind === "valkyrie" || c.kind === "costume")
+      ? (c.kind === "costume" ? `G${c.grade}` : c.partKey) : c.ticker,
   }));
 
   if (allCandidates.length === 0) return round;
@@ -867,8 +1150,11 @@ async function scanAndBuy(ctx, opts = {}) {
   const buyerBuf = addrToBuf(CFG.avatarAddress);
   const buyable = [];
   for (const c of allCandidates) {
-    if (VERIFY_ONCHAIN && !opts.simulatedListings && !opts.simulatedValkListings) {
-      const v = await verifyListingOnchain(c);
+    if (VERIFY_ONCHAIN && !opts.simulatedListings && !opts.simulatedValkListings && !opts.simulatedCostumeListings) {
+      // 时装/装备是 NonFungible ItemProduct，走 NFT 复核；FAV 符文走原复核。
+      const v = (c.kind === "costume" || c.kind === "valkyrie")
+        ? await verifyNftListingOnchain(c)
+        : await verifyListingOnchain(c);
       if (v.skip) { round.skipped.push({ productId: c.productId, reason: `onchain_${v.reason}` }); continue; }
       if (v.verified) round.verifiedOnchain = (round.verifiedOnchain || 0) + 1;
     }
@@ -888,21 +1174,25 @@ async function scanAndBuy(ctx, opts = {}) {
   if (DRY) {
     for (const c of buyable) round.bought.push({
       productId: c.productId, status: "would_buy", kind: c.kind,
-      priceNcg: c.priceNcg, unitPrice: c.kind === "valkyrie" ? c.priceNcg : c.unitPrice,
-      quantity: c.kind === "valkyrie" ? 1 : c.quantity,
+      priceNcg: c.priceNcg,
+      unitPrice: (c.kind === "valkyrie" || c.kind === "costume") ? c.priceNcg : c.unitPrice,
+      quantity: (c.kind === "valkyrie" || c.kind === "costume") ? 1 : c.quantity,
     });
     log({ level: "info", msg: `演练：命中 ${buyable.length} 单，本应购买（未提交任何交易）`,
-          fav: favCandidates.length, valkyrie: valkCandidates.length, buyable: buyable.length });
+          fav: favCandidates.length, valkyrie: valkCandidates.length,
+          costume: costumePicks.length, buyable: buyable.length });
     return round;
   }
 
   // 按 kind 分组，每组内分批打包（每笔 <= MAX_ITEMS_PER_TX），逐笔串行提交 + 等终态。
-  // 便宜的先买：Valkyrie 与 FAV 各自已按单价升序；组间先 Valkyrie（预算敏感）后 FAV。
+  // 便宜的先买：Valkyrie/FAV/时装各自已按单价升序；组间先 Valkyrie（预算敏感）后 FAV，时装最后。
+  // 时装与 Valkyrie 同为 NonFungible ItemProduct，共用 buildValkyrieBuyAction。
   const groups = [
     { kind: "valkyrie", list: buyable.filter((c) => c.kind === "valkyrie"), build: buildValkyrieBuyAction },
     { kind: "fav",      list: buyable.filter((c) => c.kind === "fav"),      build: buildBuyAction },
     { kind: "draupnir", list: buyable.filter((c) => c.kind === "draupnir"), build: buildBuyAction },
     { kind: "rune",     list: buyable.filter((c) => c.kind === "rune"),     build: buildBuyAction },
+    { kind: "costume",  list: buyable.filter((c) => c.kind === "costume"),  build: buildValkyrieBuyAction },
   ];
   let txCount = 0;
   for (const group of groups) {
@@ -937,11 +1227,15 @@ async function scanAndBuy(ctx, opts = {}) {
           rec.status = "bought";
           for (const c of batch) {
             round.bought.push({ productId: c.productId, status: "bought", kind: c.kind,
-              unitPrice: c.kind === "valkyrie" ? c.priceNcg : c.unitPrice,
-              priceNcg: c.priceNcg, quantity: c.kind === "valkyrie" ? 1 : c.quantity, txId });
+              unitPrice: (c.kind === "valkyrie" || c.kind === "costume") ? c.priceNcg : c.unitPrice,
+              priceNcg: c.priceNcg, quantity: (c.kind === "valkyrie" || c.kind === "costume") ? 1 : c.quantity, txId });
             if (c.kind === "valkyrie") {
               ctx.spentNcg += c.priceNcg;
               round.valkSpendNcg += c.priceNcg;
+            }
+            if (c.kind === "costume") {
+              ctx.costumeSpendNcg = (ctx.costumeSpendNcg || 0) + c.priceNcg;
+              round.costumeSpendNcg = ctx.costumeSpendNcg;
             }
           }
           log({ level: "info", msg: `购买成功（${group.kind}, ${batch.length} 单）`, txId, items: rec.items });
@@ -992,6 +1286,13 @@ async function daemonMode() {
       caps: RUNE_GROUP.targets.map((t) => `${t.runeId}:<=${Number(runeCap(t)) / 100}NCG`),
       lastRound: [],
     },
+    costume: {
+      enabled: ENABLE_COSTUME, targetG9: COSTUME_TARGET_G9, baselineG9: COSTUME_BASELINE_G9,
+      whiteCount: COSTUME_WHITELIST.length,
+      priceCaps: COSTUME_PRICE, spendCapNcg: COSTUME_SPEND_CAP_NCG,
+      equiv: COSTUME_EQUIV, synth: COSTUME_SYNTH,
+      holdings: null, equivBefore: null, reached: false, spentNcg: 0,
+    },
     config: {
       pollSeconds: POLL_SEC, maxRunSeconds: MAX_RUN_MS / 1000,
       verifyOnchain: VERIFY_ONCHAIN, maxItemsPerTx: MAX_ITEMS_PER_TX,
@@ -1002,7 +1303,7 @@ async function daemonMode() {
     out.ok = false; out.error = "缺少 NC_PRIVATE_KEY";
     console.log(JSON.stringify(out)); process.exit(1);
   }
-  let ctx = { spentNcg: 0 };
+  let ctx = { spentNcg: 0, costumeSpendNcg: 0 };
   if (!DRY) {
     const hex = CFG.privateKey.trim().replace(/^0x/i, "");
     if (!/^[0-9a-fA-F]{64}$/.test(hex)) {
@@ -1011,7 +1312,7 @@ async function daemonMode() {
     }
     const account = RawPrivateKey.fromHex(hex);
     const pub = await account.getPublicKey();
-    ctx = { account, pub, signer: Address.deriveFrom(pub), spentNcg: 0 };
+    ctx = { account, pub, signer: Address.deriveFrom(pub), spentNcg: 0, costumeSpendNcg: 0 };
     out.signer = ctx.signer.toString();
   }
 
@@ -1046,6 +1347,9 @@ async function daemonMode() {
             runeGroup: RUNE_GROUP.enabled
               ? `${RUNE_GROUP.targets.length}件/${RUNE_GROUP.targets.map((t) => `${t.runeId}<=${Number(runeCap(t)) / 100}`).join(",")}NCG/不封顶`
               : "关闭",
+            costume: ENABLE_COSTUME
+              ? `${COSTUME_WHITELIST.length}件/G6~9<=${COSTUME_PRICE[6]}/${COSTUME_PRICE[7]}/${COSTUME_PRICE[8]}/${COSTUME_PRICE[9]}NCG/目标G9当量${COSTUME_TARGET_G9}`
+              : "关闭",
             pollSeconds: POLL_SEC, maxRunSeconds: MAX_RUN_MS / 1000 });
     }
     try {
@@ -1061,12 +1365,22 @@ async function daemonMode() {
         out.draupnir.planCount = r.draupnir.planCount;
       }
       if (Array.isArray(r.runeGroup)) out.runeGroup.lastRound = r.runeGroup;
+      if (r.costume) {
+        out.costume.holdings = r.costume.holdings || null;
+        out.costume.equivBefore = r.costume.equivBefore ?? null;
+        out.costume.reached = !!r.costume.reached;
+        out.costume.spentNcg = ctx.costumeSpendNcg || 0;
+      }
       log({ level: "daemon", round: out.rounds, tip,
             rawCount: r.rawCount, candidateCount: r.candidateCount,
             valkCandidates: (r.valkCandidates || []).length, valkSpendNcg: ctx.spentNcg,
             draupHeld: r.draupnir?.held ?? null, draupNeed: r.draupnir?.need ?? null,
             draupPlan: r.draupnir?.planCount ?? 0,
             runeHits: (r.runeGroup || []).map((g) => `${g.runeId}:${g.candidateCount ?? 0}`).join("/"),
+            costumeHeld: r.costume?.holdings?.byGrade ?? null,
+            costumeEquiv: r.costume?.equivBefore ?? null,
+            costumeReached: r.costume?.reached ?? null,
+            costumePlan: r.costume?.planCount ?? 0,
             buyableCount: r.buyableCount, txSubmitted: r.txSubmitted,
             elapsedSec: Math.round((Date.now() - started) / 1000) });
       if (r.ok === false) { out.ok = false; out.error = r.error; handoff = "aborted"; break; }
@@ -1126,10 +1440,10 @@ async function onceMode() {
     }
     const account = RawPrivateKey.fromHex(hex);
     const pub = await account.getPublicKey();
-    ctx = { account, pub, signer: Address.deriveFrom(pub), spentNcg: 0 };
+    ctx = { account, pub, signer: Address.deriveFrom(pub), spentNcg: 0, costumeSpendNcg: 0 };
     out.signer = ctx.signer.toString();
   }
-  if (!ctx) ctx = { spentNcg: 0 };
+  if (!ctx) ctx = { spentNcg: 0, costumeSpendNcg: 0 };
   let simList = null, simValk = null;
   if (DRY && SIM_LISTINGS_FILE) {
     try {
@@ -1163,6 +1477,10 @@ async function onceMode() {
       maxUnitPriceNcg: Number(runeCap(t)) / 100, candidateCount: null,
     })),
     hits: (r.runeGroup || []).reduce((a, g) => a + (g.candidateCount || 0), 0),
+  };
+  out.costume = r.costume || {
+    enabled: ENABLE_COSTUME, targetG9: COSTUME_TARGET_G9,
+    priceCaps: COSTUME_PRICE, whiteCount: COSTUME_WHITELIST.length,
   };
   if (r.ok === false) { out.ok = false; out.error = r.error; }
   console.log(JSON.stringify(out));
@@ -1492,6 +1810,71 @@ function selfTest() {
   const termCases = [["SUCCESS", true], ["FAILURE", true], ["INVALID", true],
     ["STAGING", false], ["INCLUDED", false], ["PENDING", false]];
   for (const [s, exp] of termCases) chk(`isTerminalTxStatus(${s})`, isTerminalTxStatus(s) === exp);
+
+  // 12) 高等级时装：白名单身份 / 分级定价 / 链上持仓折算 / 停止条件（脚本只买不合成）
+  {
+    chk("时装白名单恰为 26 件", COSTUME_WHITELIST.length === 26, `len=${COSTUME_WHITELIST.length}`);
+    chk("时装白名单 itemId 无重复", new Set(COSTUME_WHITELIST.map((x) => x.id)).size === 26);
+    const gcount = [6, 7, 8, 9].map((g) => COSTUME_WHITELIST.filter((x) => x.grade === g).length);
+    chk("分级件数 G6:7/G7:13/G8:4/G9:2", JSON.stringify(gcount) === "[7,13,4,2]", `got ${gcount}`);
+    chk("周年款不在白名单", [40100042, 40100043, 40100059].every((id) => !COSTUME_ID_MAP.has(id)));
+    chk("3rd Champion/TBD占位 grade8 未纳入", [40100062, 40100063, 40100064, 40100065, 40100066, 40100067].every((id) => !COSTUME_ID_MAP.has(id)));
+    chk("定价 G6=1/G7=15/G8=120/G9=480", COSTUME_PRICE[6] === 1 && COSTUME_PRICE[7] === 15 && COSTUME_PRICE[8] === 120 && COSTUME_PRICE[9] === 480);
+    chk("合成系数 G6→7=11/G7→8=8/G8→9=4", COSTUME_SYNTH[6] === 11 && COSTUME_SYNTH[7] === 8 && COSTUME_SYNTH[8] === 4);
+    chk("当量 1G9=4G8=32G7=352G6",
+      Math.abs(COSTUME_EQUIV[8] - 1 / 4) < 1e-12 &&
+      Math.abs(COSTUME_EQUIV[7] - 1 / 32) < 1e-12 &&
+      Math.abs(COSTUME_EQUIV[6] - 1 / 352) < 1e-12);
+
+    const mkC = (itemId, grade, price, id) => ({
+      itemId, grade, price, itemId, productId: id, tradableId: "trad-" + id,
+      sellerAgentAddress: "0x" + "11".repeat(20), sellerAvatarAddress: "0x" + "22".repeat(20),
+      exist: true, legacy: false,
+    });
+    // 身份判定：白名单内 + grade 对 + 单价<=上限 命中；周年/非白名单/超价/错 grade 拒绝
+    chk("G6 price1 命中", isCostumeListing(mkC(40100031, 6, 1, "a")) === true);
+    chk("G6 price2 超上限拒绝", isCostumeListing(mkC(40100031, 6, 2, "b")) === false);
+    chk("G8 price120 边界命中", isCostumeListing(mkC(40100057, 8, 120, "c")) === true);
+    chk("G8 price121 超上限拒绝", isCostumeListing(mkC(40100057, 8, 121, "d")) === false);
+    chk("G9 price480 边界命中", isCostumeListing(mkC(40100068, 9, 480, "e")) === true);
+    chk("G9 price481 拒绝", isCostumeListing(mkC(40100068, 9, 481, "f")) === false);
+    chk("周年款 40100059 拒绝", isCostumeListing(mkC(40100059, 7, 1, "g")) === false);
+    chk("非白名单 40100062 拒绝", isCostumeListing(mkC(40100062, 8, 1, "h")) === false);
+    chk("错 grade(白名单id标错grade)拒绝", isCostumeListing(mkC(40100031, 8, 1, "i")) === false);
+    chk("exist=false 拒绝", isCostumeListing({ ...mkC(40100031, 6, 1, "j"), exist: false }) === false);
+    chk("缺 tradableId 拒绝", isCostumeListing({ ...mkC(40100031, 6, 1, "k"), tradableId: undefined }) === false);
+
+    // 候选筛选：按单价升序
+    const cands = selectCostumeCandidates([
+      mkC(40100057, 8, 120, "g8"), mkC(40100031, 6, 1, "g6a"), mkC(40100031, 6, 2, "g6b"),
+    ]);
+    chk("候选只留达标 2 件(g6b超价剔除)", cands.length === 2, `len=${cands.length}`);
+    chk("候选按单价升序(g6a=1 在前, g8=120)", cands[0].priceNcg === 1 && cands[1].priceNcg === 120,
+      `got ${cands.map((c) => c.priceNcg)}`);
+    chk("候选带 kind= costume / itemSubType=FullCostume",
+      cands.every((c) => c.kind === "costume" && c.itemSubType === "FullCostume"));
+
+    // 停止条件（存量 G9 扣基线）：默认基线=1
+    chk("基线=1", COSTUME_BASELINE_G9 === 1);
+    chk("仅有存量1件G9(已扣基线)→当量0", costumeEquiv({ 6: 0, 7: 0, 8: 0, 9: 1 }) === 0);
+    chk("存量1件G9+1件G8→当量0.25(存量不算)", Math.abs(costumeEquiv({ 6: 0, 7: 0, 8: 1, 9: 1 }) - 0.25) < 1e-12);
+    chk("存量1件G9+4件G8→当量1(需再1)", Math.abs(costumeEquiv({ 6: 0, 7: 0, 8: 4, 9: 1 }) - 1) < 1e-12);
+    chk("存量1件G9+8件G8→当量2 达标", Math.abs(costumeEquiv({ 6: 0, 7: 0, 8: 8, 9: 1 }) - 2) < 1e-12);
+    chk("存量2件G9→当量1(只算净增1)", Math.abs(costumeEquiv({ 6: 0, 7: 0, 8: 0, 9: 2 }) - 1) < 1e-12);
+    chk("用G6折算 352件→当量1", Math.abs(costumeEquiv({ 6: 352, 7: 0, 8: 0, 9: 1 }) - 1) < 1e-9);
+    // 买入规划：当前账号基线持仓(1件G9) → 需补当量2；给两件G9成品应达标停手
+    {
+      const held = { 6: 0, 7: 0, 8: 0, 9: 1 };
+      const twoG9 = [mkC(40100068, 9, 480, "p1"), mkC(40100069, 9, 480, "p2")];
+      const plan = planCostumePurchase(selectCostumeCandidates(twoG9), { byGrade: held }, { target: 2, spendCapNcg: 0 });
+      chk("需补2当量：买2件G9成品达标", plan.reached === true && plan.count === 2, `count=${plan.count} equiv=${plan.equivAfter}`);
+      chk("计划不超买(达标即停,无第3件)", plan.count === 2);
+      const noNeed = planCostumePurchase(selectCostumeCandidates(twoG9), { byGrade: { 6: 0, 7: 0, 8: 8, 9: 1 } }, { target: 2, spendCapNcg: 0 });
+      chk("已达标(存量+8件G8)→不买", noNeed.count === 0 && noNeed.reached === true);
+      const capPlan = planCostumePurchase(selectCostumeCandidates(twoG9), { byGrade: held }, { target: 2, spendCapNcg: 500 });
+      chk("花费封顶500→只买1件G9", capPlan.count === 1 && capPlan.spendNcg === 480, `count=${capPlan.count} spend=${capPlan.spendNcg}`);
+    }
+  }
 
   console.log(`\n  self-test: ${pass}/${total} 通过`);
   process.exit(pass === total ? 0 : 1);
