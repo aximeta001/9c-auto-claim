@@ -7,8 +7,9 @@ name: 9C 市场扫货 (Heimdall / Stun Rune + Valkyrie + Draupnir + 符文四件
 #  监控：job 内 `market-buy.mjs --daemon` 常驻 5.5h，每 ~60s 扫一次市场，三个目标：
 #        · Stun Rune (Adventure)：按 ticker 精确拉取挂单（唯一 ticker，绝不名字搜索；
 #          Stun Rune (Arena) 永不混入），单价 <= 0.2 NCG/件 才买（整数比较）。
-#        · Valkyrie 五部位装备：itemId 段位精确匹配 Sword/Armor/Belt/Necklace/Ring，
-#          lv>=3、单价<=2 NCG、全部元素变体；本次运行累计封顶 500 NCG。
+#        · Valkyrie 五部位装备【2026-12-11 起暂停，--no-valkyrie】：用户已买够，
+#          资金转投时装等方向。原规则留档：itemId 段位精确匹配 Sword/Armor/Belt/Necklace/Ring，
+#          lv>=3、单价<=2 NCG、全部元素变体；本次运行累计封顶 500 NCG。恢复时删 --no-valkyrie。
 #        · Draupnir（德劳普尼尔）：ticker RUNESTONE_DRAUPNIR / RuneSheet id 10060，
 #          单价 <= 40 NCG/个；只买 10/20 整堆（20 装总价 <= 800 可一次买齐），
 #          零散两堆可凑 10（总价 <= 400）；按链上总持仓判定，达 40 个即停。
@@ -67,11 +68,11 @@ permissions:
   actions: write      # 接力 step 调用 workflow_dispatch REST API 必需
 
 concurrency:
-  # 组名带 -v5：2026-12-11 时装扫货上线后由 `-v4` 更名而来（v4 见上方目标说明）。
+  # 组名带 -v6：2026-12-11 暂停 Valkyrie 装备扫货后由 `-v5` 更名而来。
   # 并发组在 run 启动瞬间锁定，改组名即可让新代码立刻在另一组起跑，不必等
   # 旧 job 跑满 5.5h 交棒，也不必取消正在值守的 job（PAT 无 actions:write）。
-  # 旧 job 结束时它 dispatch 的接力 run 读本文件，自动落入 v5 组串行接管。
-  group: 9c-market-buy-v5       # 独立组：绝不与 claim.yml 的 9c-auto-claim 共用
+  # 旧 job 结束时它 dispatch 的接力 run 读本文件，自动落入 v6 组串行接管。
+  group: 9c-market-buy-v6       # 独立组：绝不与 claim.yml 的 9c-auto-claim 共用
   cancel-in-progress: false      # 绝不能取消正在值守的 job
 
 jobs:
@@ -126,6 +127,10 @@ jobs:
           # （10 个符文 ticker + Valkyrie 5 部位），原先再 sleep 60s = ~104s/轮，
           # 低价挂单（如昏厥符文 0.2）常在两轮之间被别人秒走。降低 sleep 提频。
           EXTRA="$EXTRA --poll-seconds 15"
+          # 2026-12-11：用户要求暂停 Valkyrie 装备扫货（已买够，资金转投时装等其他方向）。
+          # 仅关闭装备一路；昏厥符文/Draupnir/符文四件套/奥丁四件套/时装全部保持开启。
+          # 恢复装备扫货：删掉下面这一行即可。
+          EXTRA="$EXTRA --no-valkyrie"
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DRY_RUN" = "true" ]; then
             echo "手动验证模式：只扫描一轮，不值守、不提交、不接力"
             node market-buy.mjs --dry-run 2>&1 | tee "$RUNNER_TEMP/daemon.log"
