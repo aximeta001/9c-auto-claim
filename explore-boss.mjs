@@ -51,7 +51,7 @@
  *   node explore-boss.mjs --floor 28                    dry-run 预览（指定目标 28 层）
  *   node explore-boss.mjs --execute                     **真实爬楼**（目标按 BOSS 自动：Surtr 30 / Hella 29）
  *   node explore-boss.mjs --execute --floor 29          真实爬楼到 29 层
- *   node explore-boss.mjs --execute --max-attempts 20   真实爬楼、最多 20 笔
+ *   node explore-boss.mjs --execute --max-attempts 15   真实爬楼、最多 15 笔（硬上限 15）
  *   node explore-boss.mjs --execute --season 1445       手工指定赛季号
  *   node explore-boss.mjs --execute --no-unlock         禁止解锁（只爬已解锁的层）
  *
@@ -60,7 +60,7 @@
  *   --dry-run            显式预览（与默认行为一致；与 --execute 同时出现时以 --dry-run 为准）
  *   --floor N            目标层数（覆盖按 BOSS 的自动值；未确认 BOSS 必须用它显式指定）
  *   --surtr-floor N      Surtr 目标层数，默认 30
- *   --max-attempts N     最多提交多少笔 explore（防无限重试），默认 15
+ *   --max-attempts N     最多提交多少笔交易（防无限重试），默认 15、硬上限 15（2026-12-15 收紧）
  *   --gap-ms N           两笔之间的间隔，默认 3000
  *   --final-tries N      单笔终态轮询轮数，默认 12
  *   --final-interval-ms N 单笔终态轮询间隔，默认 3000
@@ -191,7 +191,9 @@ const numArg = (flag, def) => {
 const FLOOR_OVERRIDE = args.includes("--floor") && Number.isFinite(Number(args[args.indexOf("--floor") + 1]))
   ? Math.trunc(Number(args[args.indexOf("--floor") + 1])) : null;
 const SURTR_FLOOR = Math.max(1, Math.min(TOTAL_FLOOR, Math.trunc(numArg("--surtr-floor", 30))));
-const MAX_ATTEMPTS = Math.max(1, Math.min(60, Math.trunc(numArg("--max-attempts", 15))));
+// 硬上限 15（2026-12-15 用户要求）：爬到 30 层物理下限就是 11 笔（6 explore + 5 unlock），
+// 15 已含 4 笔打不过时的重试余量。上限锁死 15，即使误传更大的 --max-attempts 也无效。
+const MAX_ATTEMPTS = Math.max(1, Math.min(15, Math.trunc(numArg("--max-attempts", 15))));
 const GAP_MS = Math.max(0, numArg("--gap-ms", 3000));
 const FINAL_TRIES = Math.max(1, Math.min(60, Math.trunc(numArg("--final-tries", CFG.confirmTries))));
 const FINAL_INTERVAL_MS = Math.max(200, numArg("--final-interval-ms", CFG.confirmIntervalMs));
@@ -647,7 +649,7 @@ async function selfTest() {
   ok("真 INVALID 不误判", !isPhantomInvalid({ txStatus: "INVALID", blockIndex: 1, exceptionNames: [] }));
 
   // 参数边界
-  ok("MAX_ATTEMPTS 在 1..60", MAX_ATTEMPTS >= 1 && MAX_ATTEMPTS <= 60);
+  ok("MAX_ATTEMPTS 在 1..15", MAX_ATTEMPTS >= 1 && MAX_ATTEMPTS <= 15);
 
   // 挑战推断（失败层 / AP）—— 用本次赛季1477真实数据做回归
   {

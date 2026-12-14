@@ -49,6 +49,12 @@
 - **代码落点**：`explore-boss.mjs` 顶部参数白名单 `BOOL_FLAGS` / `VALUE_FLAGS`、
   `findUnknownArg()`、`DRY = !EXECUTE || --dry-run`；自测含 6 条护栏断言。
 
+- **规则 4（2026-12-15 用户要求）：爬楼尝试次数硬上限 = 15 笔**。
+  - 爬到 30 层的物理下限就是 11 笔（6 explore + 5 unlock），15 笔已含 4 笔重试余量。
+  - 启动爬楼**不许显式传 `--max-attempts 40` 这类大数**（12-14 那次就是我手传 40 才抬高的）；
+    直接用默认值 15 即可。即使误传更大值，`explore-boss.mjs` 的 `Math.min(15, ...)` 也会钳回 15。
+  - 代码落点：`explore-boss.mjs` 的 `MAX_ATTEMPTS = Math.max(1, Math.min(15, ...))`。
+
 ### 2. 顺序不可颠倒：先确认达标，再 sweep
 
 - 爬楼 → 读链上 floor 复核 → 确认 ≥ 目标层 → 才允许 sweep。
