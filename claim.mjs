@@ -608,6 +608,20 @@ function pickEquipmentSlot(eqs, subtype) {
   return pickEquipmentSlots(eqs, subtype, 1)[0] || null;
 }
 
+// 完整性护栏（纯函数，供 self-test 覆盖）：只强制 6 件常规装备；时装数量【不强制】。
+// 2026-12-14 修复：链上 HackAndSlashSweep.costumes 允许 0~N 件（lib9c ValidateCostumeV2
+// 只校验合法性、不要求正好 2 件，官方测试即含空 costumes 用例）。旧版 "必须恰好2件"
+// 会在用户卖掉/拿去做收藏后把合法的 1 件状态误判为异常，导致 sweep 拒绝构造 →
+// AP 满时日常领不到（tomoon 2026-12-14 实测已装备时装=1，日常被 sweep_blocked 挡住）。
+function loadoutMissing(regular, equippedCo) {
+  const missing = [];
+  for (const [subtype, n] of REGULAR_SLOTS) {
+    const got = (regular || []).filter(e => e.itemSubType === subtype).length;
+    if (got < n) missing.push(`${subtype}=${got}(期望${n})`);
+  }
+  return missing;
+}
+
 // 现场读取当前穿戴装备/时装 + 拥有符文列表（权威链上状态），构造 sweep 的装备字段。
 // 这是本次改造的核心：装备/时装每次都实时读，换装后自动跟上，绝不再套旧模板 GUID。
 async function resolveLiveLoadout() {
@@ -641,14 +655,11 @@ async function resolveLiveLoadout() {
   const aura = pickEquipmentSlot(eqs, AURA_SUBTYPE);
   const grimoire = pickEquipmentSlot(eqs, GRIMOIRE_SUBTYPE);
   const equippedCo = cos.filter(c => c.equipped);
-  // 完整性护栏：每个常规槽位必须凑齐 + 2 时装（基础装备缺失说明状态异常）。
-  // 气场/魔典缺失不再阻断 —— 用背包补，补不到就用现有装备构造，绝不再卡死日常。
-  const missing = [];
-  for (const [subtype, n] of REGULAR_SLOTS) {
-    const got = regular.filter(e => e.itemSubType === subtype).length;
-    if (got < n) missing.push(`${subtype}=${got}(期望${n})`);
-  }
-  if (equippedCo.length !== 2) missing.push(`时装=${equippedCo.length}(期望2)`);
+  // 完整性护栏：只强制 6 件常规装备凑齐（基础装备缺失说明状态异常）。
+  // 2026-12-14：时装数量不再强制为 2 —— 链上 sweep 的 costumes 可为 0~N 件，
+  // 卖掉一件/拿去做收藏后剩 1 件是合法状态，不能因此卡死日常（tomoon 实测教训）。
+  // 气场/魔典缺失也不再阻断 —— 用背包补，补不到就用现有装备构造，绝不再卡死日常。
+  const missing = loadoutMissing(regular, equippedCo);
   if (missing.length) {
     throw new Error(`当前穿戴装备不完整(${missing.join("; ")})，拒绝构造以免装备校验失败浪费 AP`);
   }
@@ -1249,6 +1260,22 @@ function selfTest() {
     const picked = REGULAR_SLOTS.flatMap(([t, n]) => pickEquipmentSlots(oneRing, t, n));
     const ok = picked.length === 5 && pickEquipmentSlots(oneRing, "RING", 2).length === 1;
     console.log(`  真实缺槽仍可被护栏识别(单戒指=1) = ${ok}  ${ok ? "OK" : "FAIL"}`);
+    if (ok) pass++;
+  }
+  // 2026-12-14 回归：时装不再强制 2 件（tomoon 卖掉一件后已装备=1 也要能领日常）。
+  // 0/1/2 件都放行；常规装备缺槽仍被拦截（护栏未整体放宽）。
+  total++;
+  {
+    const six = [
+      ["WEAPON", "w", 5], ["ARMOR", "a", 4], ["BELT", "b", 3],
+      ["NECKLACE", "n", 6], ["RING", "r1", 7], ["RING", "r2", 8],
+    ].map(([itemSubType, itemId, level]) => pickEquipmentSlots(
+      [{ itemSubType, itemId, level, equipped: true }], itemSubType, 1)[0]);
+    const ok = loadoutMissing(six, []).length === 0 &&      // 0 件时装放行
+               loadoutMissing(six, [{ equipped: true }]).length === 0 &&  // 1 件放行
+               loadoutMissing(six, [{ equipped: true }, { equipped: true }]).length === 0 && // 2 件放行
+               loadoutMissing(six.slice(0, 5), [{ equipped: true }]).length > 0; // 常规缺 1 件仍拦截
+    console.log(`  时装0/1/2件均放行+常规缺槽仍拦截 = ${ok}  ${ok ? "OK" : "FAIL"}`);
     if (ok) pass++;
   }
   // stage→world 派生：401-450→9, 451-500→10, 1-50→1（降级时 worldId 必须跟着变）
