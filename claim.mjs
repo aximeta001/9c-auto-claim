@@ -608,11 +608,14 @@ function pickEquipmentSlot(eqs, subtype) {
   return pickEquipmentSlots(eqs, subtype, 1)[0] || null;
 }
 
-// 完整性护栏（纯函数，供 self-test 覆盖）：只强制 6 件常规装备；时装数量【不强制】。
-// 2026-12-14 修复：链上 HackAndSlashSweep.costumes 允许 0~N 件（lib9c ValidateCostumeV2
-// 只校验合法性、不要求正好 2 件，官方测试即含空 costumes 用例）。旧版 "必须恰好2件"
-// 会在用户卖掉/拿去做收藏后把合法的 1 件状态误判为异常，导致 sweep 拒绝构造 →
-// AP 满时日常领不到（tomoon 2026-12-14 实测已装备时装=1，日常被 sweep_blocked 挡住）。
+// 完整性【诊断】（纯函数，供 self-test 覆盖）：列出常规装备缺口，仅用于日志/告警，
+// 【不再拦截构造】。2026-12-14 用户明确放宽：某类装备背包里实在没有了也可以先空着，
+// 优先保证 sweep + 领日常，只要最终 CP 满足 sweep 最低要求即可。
+// 沿革：早期强制"6常规+恰好2时装"，会把合法状态误判异常、卡死日常——
+//   ① 时装 2→0~N 件（tomoon 卖装后已装备=1 停领，commit 216a0ae）；
+//   ② 常规缺槽不再抛错（本次）——CP 够不够交给链上 NotEnoughCombatPoint 反馈 +
+//      现有逐级降关卡（lower_stage / SWEEP_MIN_STAGE）兜底，不在本地臆断 CP。
+// 符文/时装/气场/魔典一律跟随链上真实装配，绝不主动清空或强制补齐。
 function loadoutMissing(regular, equippedCo) {
   const missing = [];
   for (const [subtype, n] of REGULAR_SLOTS) {
@@ -655,13 +658,15 @@ async function resolveLiveLoadout() {
   const aura = pickEquipmentSlot(eqs, AURA_SUBTYPE);
   const grimoire = pickEquipmentSlot(eqs, GRIMOIRE_SUBTYPE);
   const equippedCo = cos.filter(c => c.equipped);
-  // 完整性护栏：只强制 6 件常规装备凑齐（基础装备缺失说明状态异常）。
-  // 2026-12-14：时装数量不再强制为 2 —— 链上 sweep 的 costumes 可为 0~N 件，
-  // 卖掉一件/拿去做收藏后剩 1 件是合法状态，不能因此卡死日常（tomoon 实测教训）。
-  // 气场/魔典缺失也不再阻断 —— 用背包补，补不到就用现有装备构造，绝不再卡死日常。
+  // 完整性【诊断，不拦截】（2026-12-14 用户放宽）：常规缺槽只记录日志，照常用现有
+  // 装备构造 sweep —— 某类装备背包里没有了就先空着，优先保 sweep + 领日常。
+  // CP 够不够不在此臆断：交给链上 NotEnoughCombatPoint 反馈，走已有的逐级降关卡
+  // （lower_stage / SWEEP_MIN_STAGE）兜底；实在过不了才告警（那才是真 CP 不足）。
+  // 时装 0~N 件、气场/魔典可选，均跟随链上真实装配，绝不主动清空或强制补齐。
   const missing = loadoutMissing(regular, equippedCo);
   if (missing.length) {
-    throw new Error(`当前穿戴装备不完整(${missing.join("; ")})，拒绝构造以免装备校验失败浪费 AP`);
+    log({ level: "warn", reward: "daily",
+          msg: `常规装备缺槽(${missing.join("; ")})，仍按现有装备构造 sweep（CP 不足由降关卡兜底）` });
   }
   const equipment = [...regular, ...(aura ? [aura] : []), ...(grimoire ? [grimoire] : [])];
   const equipmentIds = equipment.map(e => uuidToDotnet(e.itemId));
@@ -1262,8 +1267,8 @@ function selfTest() {
     console.log(`  真实缺槽仍可被护栏识别(单戒指=1) = ${ok}  ${ok ? "OK" : "FAIL"}`);
     if (ok) pass++;
   }
-  // 2026-12-14 回归：时装不再强制 2 件（tomoon 卖掉一件后已装备=1 也要能领日常）。
-  // 0/1/2 件都放行；常规装备缺槽仍被拦截（护栏未整体放宽）。
+  // 2026-12-14 回归：时装 0/1/2 件都放行（tomoon 卖装教训）；
+  // loadoutMissing 仍是【诊断】函数：能列出常规缺口，但不再阻断构造。
   total++;
   {
     const six = [
@@ -1271,12 +1276,29 @@ function selfTest() {
       ["NECKLACE", "n", 6], ["RING", "r1", 7], ["RING", "r2", 8],
     ].map(([itemSubType, itemId, level]) => pickEquipmentSlots(
       [{ itemSubType, itemId, level, equipped: true }], itemSubType, 1)[0]);
-    const ok = loadoutMissing(six, []).length === 0 &&      // 0 件时装放行
+    const ok = loadoutMissing(six, []).length === 0 &&      // 0 件时装放行（不进 missing）
                loadoutMissing(six, [{ equipped: true }]).length === 0 &&  // 1 件放行
                loadoutMissing(six, [{ equipped: true }, { equipped: true }]).length === 0 && // 2 件放行
-               loadoutMissing(six.slice(0, 5), [{ equipped: true }]).length > 0; // 常规缺 1 件仍拦截
-    console.log(`  时装0/1/2件均放行+常规缺槽仍拦截 = ${ok}  ${ok ? "OK" : "FAIL"}`);
+               loadoutMissing(six.slice(0, 5), [{ equipped: true }]).length > 0; // 诊断仍能识别缺槽
+    console.log(`  时装不设限+缺槽可诊断(不拦截) = ${ok}  ${ok ? "OK" : "FAIL"}`);
     if (ok) pass++;
+  }
+  // 2026-12-14 回归：常规缺槽（背包也没有）时 buildSweepActionLive 仍能构造，
+  // 不抛"装备不完整"；equipments 用剩下的即可，CP 交给链上降级兜底。
+  total++;
+  try {
+    const partial = {
+      equipmentIds: [Buffer.from("11".repeat(16), "hex"), Buffer.from("22".repeat(16), "hex")], // 仅 2 件武器
+      costumeIds: [],
+      ownedRuneIds: new Set(),
+    };
+    const b = buildSweepActionLive(partial, { runeSlots: [], stageId: 446 }, 446);
+    const eqs = b.action.get("values").get("equipments");
+    const ok = eqs.length === 2;
+    console.log(`  缺槽(仅2件装备)仍可构造 sweep 不抛错 = ${ok}  ${ok ? "OK" : "FAIL"}`);
+    if (ok) pass++;
+  } catch (e) {
+    console.log(`  缺槽(仅2件装备)仍可构造 sweep 不抛错 = false (抛错:${String(e.message).slice(0, 60)})  FAIL`);
   }
   // stage→world 派生：401-450→9, 451-500→10, 1-50→1（降级时 worldId 必须跟着变）
   total++;
