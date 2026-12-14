@@ -237,6 +237,52 @@ async function gqlRpc(query, variables = {}) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// GoldenDust(600201) 库存：只用 InventoryV2 原始 state（account=0x...001c）读，
+// 按 FungibleItem 的 count 累加。绝不用 stateQuery.avatar.inventory.materials 的
+// 条目数 —— 那个 GraphQL 字段不暴露 count，每个条目=GUID 而非数量，实测会把
+// 2076 个 GD 误读成 1 个（2026-12-14 事故）。口径与 sweep-boss.mjs 的 AP 药水一致。
+function toNonNegInt(x) {
+  const s = Buffer.isBuffer(x) ? x.toString("utf8") : String(x);
+  if (!/^\d+$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isSafeInteger(n) ? n : null;
+}
+function parseGoldenDustFromState(hexOrNull) {
+  if (!hexOrNull || typeof hexOrNull !== "string") return null;
+  const hex = hexOrNull.startsWith("0x") ? hexOrNull.slice(2) : hexOrNull;
+  if (!/^[0-9a-fA-F]+$/.test(hex) || hex.length % 2 !== 0) return null;
+  let list;
+  try { list = decode(Buffer.from(hex, "hex")); } catch (_) { return null; }
+  if (!Array.isArray(list) || !list.length) return null;
+  let total = 0, stacks = 0;
+  for (const e of list) {
+    if (!e || typeof e.get !== "function") continue;
+    const item = e.get("item");
+    if (!Array.isArray(item) || item.length < 2) continue;
+    if (toNonNegInt(item[1]) !== GOLDEN_DUST_ID) continue;
+    const c = toNonNegInt(e.get("count"));
+    if (c === null) return null;
+    stacks++; total += c;
+  }
+  return { total, stacks };
+}
+async function fetchGoldenDust() {
+  const q = "query($a:Address!,$c:Address!){ state(address:$a, accountAddress:$c) }";
+  // state 原始 bencodex 体积大、偶发慢，逐节点直连并给足超时（gqlRpc 默认 45s 不够）。
+  for (const url of CFG.rpcUrls) {
+    try {
+      const d = await gql(url, q, { a: CFG.avatarAddress, c: INVENTORY_ACCOUNT }, 120000);
+      if (d.errors) throw new Error(d.errors[0].message.slice(0, 120));
+      const r = parseGoldenDustFromState(d.data?.state);
+      if (r) return r;
+    } catch (e) {
+      log({ level: "warn", msg: "GoldenDust 节点读取失败，换下一个", url, err: String(e.message).slice(0, 80) });
+    }
+  }
+  log({ level: "warn", msg: "GoldenDust 库存读取失败；如需解锁楼层请留意链上 NotEnoughGoldenDust 反馈" });
+  return null;
+}
+
 // ---------------- 链上读取 ----------------
 async function getTip() {
   const d = await gqlRpc("{ nodeStatus { tip { index } } }");
@@ -650,6 +696,14 @@ async function main() {
   log({ level: "info", msg: "链上个人赛季状态（Heimdall）", floor: st.floor, maxFloor: st.maxFloor,
     boss: `${st.bossName}(${st.bossId})`, finished: st.finished,
     start: Number(st.start), end: Number(st.end), usedGoldenDust: st.usedGoldenDust, usedNcg: st.usedNcg });
+
+  // 门票余额（InventoryV2 权威口径）——每次都查，避免用错口径误判"没票"。
+  const gd = await fetchGoldenDust();
+  if (gd) {
+    log({ level: "info", msg: "GoldenDust 库存（链上 InventoryV2）", goldenDust: gd.total, stacks: gd.stacks });
+  } else {
+    log({ level: "warn", msg: "GoldenDust 库存读取失败；如需解锁楼层请留意链上 NotEnoughGoldenDust 反馈" });
+  }
 
   const tip = await getTip();
   if (st.finished || tip > st.end || tip < st.start) {

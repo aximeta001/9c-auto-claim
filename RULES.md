@@ -66,6 +66,15 @@
 
 - `unlock_floor` 强制 `u=false`（Golden Dust），**绝不使用 NCG**。
 - 复核 `usedNcg` 必须为 0。
+- **查 GD 余额必须用 InventoryV2 权威口径（2026-12-14 事故）**：读 `state(address=avatar,
+  accountAddress=0x...001c)` 的原始 bencodex，按 FungibleItem 的 `count` 累加 itemId=600201。
+  代码落点：`explore-boss.mjs` `fetchGoldenDust()` / `parseGoldenDustFromState()`（与
+  `sweep-boss.mjs` 读 AP 药水同口径），每次爬楼启动自动打印 GD 库存。
+  - **禁止**用 `stateQuery.avatar.inventory.materials` 的**条目数**当 GD 数量 —— 该 GraphQL
+    字段不暴露 count、每个条目是一个 GUID（可堆叠多个）。曾把 2076 个 GD 误读成 1 个，
+    被用户当场纠正。爬楼前必看脚本打印的 `GoldenDust 库存` 行，勿自行用错口径下结论。
+- 解锁 6/11/16/21/26 层分别耗 GD 100/200/300/200/100（爬到 30 层共 900）；爬满 30 层
+  前 5 层（maxFloor=5）不需要门票，直接用 explore 爬。
 
 ### 5. 日常 sweep 绝不能用空符文（会把你身上的符文清空）
 
@@ -181,6 +190,7 @@
 | 2026-11-26 | 日常 sweep 带空符文写回冒险符文槽，bnb 每次都被清空 | 本文件第 5 条；代码 `claim.mjs` `pickLatestAdventureRuneSlots()` |
 | 2026-12-14 | tomoon 卖掉一件时装（已装备 2→1）触发"必须恰好2件"硬校验，sweep 拒构造、日常停领 | 本文件第 5/11 条；代码 `claim.mjs` `loadoutMissing()` 去掉时装数量强制，commit `216a0ae` |
 | 2026-12-14 | 用户授权：某类装备背包没了可空着、符文/时装/气场/魔典特殊情况可个别调整，只为保 sweep+日常，绝不每次全清 | 本文件第 11 条；代码 `claim.mjs` `loadoutMissing()` 降级为纯诊断、缺槽不拦截；自测 63/63 |
+| 2026-12-14 | 爬楼查 GD 余额用错口径：把 GraphQL `inventory.materials` 条目数当数量，2076 个 GD 误读成 1 个，被用户纠正 | 本文件第 4 条；代码 `explore-boss.mjs` 新增 `fetchGoldenDust()` 用 InventoryV2 state count 口径，启动自动打印 |
 
 ---
 
