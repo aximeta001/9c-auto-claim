@@ -1,0 +1,191 @@
+name: 9C 食物收藏批量制造（链上自校准 + 自接力）
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 目标：按食物收藏需求批量制造食物。用户只需最后自己激活收藏。
+#
+# 架构（完全不依赖 WorkBuddy / 任何外部闹钟，点一次自动跑到全部完成）：
+#   1) 每个 job 先读链上实时快照（食物库存/已激活收藏/材料/槽位/nonce）；
+#   2) 用幂等规划脚本算出「还差多少件」的队列——已到账的食物、已激活的
+#      收藏会自动扣除，因此重启/接力都不会重复制造，天然断点续接；
+#   3) 用单槽位「comb + rapid」捆绑批量制造（每笔交易=一个 action，逐笔
+#      SUCCESS 确认）；8 秒/笔是链的物理下限，单槽位即最优；
+#   4) 单 job 预算耗尽后在批次边界正常交棒，最后一个 step 用 workflow_dispatch
+#      触发自己，下一个 job 重新从链上校准，直到队列为空（全部完成）。
+#
+# 触发：只有 workflow_dispatch。dry_run 默认勾选（只预览不花材料）；
+#       真跑请取消勾选 dry_run。
+#
+# 私钥：复用现有 keystore Secrets，仅在 runner 内临时解密成 .env（600），
+#       job 结束即销毁。不上传明文私钥。
+# ═══════════════════════════════════════════════════════════════════════════
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '默认勾选：只预览、不制造。要真跑请取消勾选'
+        type: boolean
+        default: true
+      budget_sec:
+        description: '单 job 制造预算秒数（留空=17400≈4.83h）。小于 job timeout，留余量给收尾和接力'
+        type: string
+        default: ''
+      gap_ms:
+        description: '笔间间隔毫秒（留空=200）'
+        type: string
+        default: ''
+      slot:
+        description: '制造槽位（默认 3，用户指定用消耗沙漏最少的那个）'
+        type: string
+        default: '3'
+
+permissions:
+  contents: read
+  actions: write   # 接力 step 调用 workflow_dispatch REST API 必需
+
+concurrency:
+  group: 9c-craft-foods        # 独立组：不与其它自动化共用，同组只留 1 个 running
+  cancel-in-progress: false
+
+jobs:
+  craft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360        # 6h 上限；脚本预算 4.83h，留余量给收尾与接力 step
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 准备 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci --omit=dev --no-audit --no-fund
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: 解密 keystore 生成 .env（仅本 runner 内，600 权限）
+        env:
+          NC_KEYSTORE_JSON: ${{ secrets.NC_KEYSTORE_JSON }}
+          NC_KEYSTORE_PASS: ${{ secrets.NC_KEYSTORE_PASS }}
+          NC_AVATAR: ${{ vars.NC_AVATAR }}
+        run: |
+          set -e
+          if [ -z "$NC_KEYSTORE_JSON" ] || [ -z "$NC_KEYSTORE_PASS" ]; then
+            echo "缺少 NC_KEYSTORE_JSON / NC_KEYSTORE_PASS Secrets"; exit 1
+          fi
+          umask 077
+          trap 'rm -f .keystore.json .kpass' EXIT
+          printf '%s' "$NC_KEYSTORE_JSON" > .keystore.json
+          printf '%s' "$NC_KEYSTORE_PASS" > .kpass
+          ARGS="--keystore .keystore.json --passphrase-file .kpass"
+          if [ -n "$NC_AVATAR" ]; then ARGS="$ARGS --avatar $NC_AVATAR"; fi
+          node import-key.mjs $ARGS
+
+      - name: 链上实时快照
+        run: |
+          set -o pipefail
+          SNAP_OUT="$GITHUB_WORKSPACE/data/snapshot.json" node _snapshot.mjs 2>&1 | tee "$RUNNER_TEMP/snap.log"
+          exit ${PIPESTATUS[0]}
+
+      - name: 幂等规划队列
+        run: |
+          set -o pipefail
+          python3 data/replan.py 2>&1 | tee "$RUNNER_TEMP/replan.log"
+          exit ${PIPESTATUS[0]}
+
+      - name: 判断是否还有待造
+        id: check
+        run: |
+          QLEN=$(python3 -c "import json;print(json.load(open('data/craft_plan.json'))['queueLen'])")
+          echo "queueLen=$QLEN" >> "$GITHUB_OUTPUT"
+          if [ "$QLEN" -le 0 ]; then
+            echo "NEED_CRAFT=false" >> "$GITHUB_OUTPUT"
+            echo "链上校准结果：队列为空，全部食物已到账/材料已用尽，无需制造。"
+          else
+            echo "NEED_CRAFT=true" >> "$GITHUB_OUTPUT"
+            echo "链上校准结果：还需制造 $QLEN 件。"
+          fi
+
+      - name: 批量制造（单槽位 comb+rapid 捆绑）
+        if: steps.check.outputs.NEED_CRAFT == 'true'
+        env:
+          DRY: ${{ inputs.dry_run }}
+          BUDGET: ${{ inputs.budget_sec }}
+          GAP: ${{ inputs.gap_ms }}
+          SLOT_IN: ${{ inputs.slot }}
+        run: |
+          set -o pipefail
+          EXTRA="--slot ${SLOT_IN:-3} --queue data/craft_queue.json --batch 10"
+          case "$GAP" in ''|*[!0-9]*) EXTRA="$EXTRA --gap-ms 200" ;; *) EXTRA="$EXTRA --gap-ms $GAP" ;; esac
+          case "$BUDGET" in ''|*[!0-9]*) EXTRA="$EXTRA --budget-sec 17400" ;; *) EXTRA="$EXTRA --budget-sec $BUDGET" ;; esac
+          if [ "$DRY" = "true" ]; then EXTRA="$EXTRA --dry-run"; else EXTRA="$EXTRA --execute"; fi
+          echo "运行参数: $EXTRA"
+          node craft-single.mjs $EXTRA 2>&1 | tee "$RUNNER_TEMP/craft.log"
+          exit ${PIPESTATUS[0]}
+
+      - name: 汇总规划
+        if: always()
+        run: |
+          echo "=== 规划元信息 ==="
+          cat data/craft_plan.json 2>/dev/null || echo "（无）"
+
+      - name: 接力（触发下一个 job 继续校准+制造）
+        if: always()
+        env:
+          DISPATCH_TOKEN: ${{ secrets.NC_DISPATCH_TOKEN || github.token }}
+          RELAY_REPO: ${{ github.repository }}
+          RELAY_REF: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          BUDGET: ${{ inputs.budget_sec }}
+          GAP: ${{ inputs.gap_ms }}
+          SLOT_IN: ${{ inputs.slot }}
+          NEED_CRAFT: ${{ steps.check.outputs.NEED_CRAFT }}
+        run: |
+          # 只在「真跑 + 还需要制造 + 预算耗尽正常交棒」时接力。
+          # dry_run、队列已空、异常中止都不接力，避免空转刷 run。
+          if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$DRY_RUN" = "true" ]; then
+            echo "演练/非手动触发：不接力"; exit 0
+          fi
+          if [ "$NEED_CRAFT" != "true" ]; then
+            echo "队列已空（全部完成）：不接力，任务结束"; exit 0
+          fi
+          LOG="$RUNNER_TEMP/craft.log"
+          if ! grep -q '"level":"handoff"' "$LOG" 2>/dev/null; then
+            echo "未检测到正常交棒标记（可能已全部造完或异常中止），不接力"; exit 0
+          fi
+          echo "检测到正常交棒，发起接力…"
+          # 用 jq 安全构造 inputs JSON，保持参数不丢
+          python3 - <<'PY' > "$RUNNER_TEMP/relay_inputs.json"
+          import json, os
+          d = {"dry_run": "false"}
+          if os.environ.get("BUDGET"): d["budget_sec"] = os.environ["BUDGET"]
+          if os.environ.get("GAP"): d["gap_ms"] = os.environ["GAP"]
+          if os.environ.get("SLOT_IN"): d["slot"] = os.environ["SLOT_IN"]
+          print(json.dumps(d))
+          PY
+          CODE=""
+          for i in 1 2 3; do
+            CODE=$(curl -sS -m 30 -o "$RUNNER_TEMP/relay_resp.txt" -w "%{http_code}" -X POST \
+              -H "Authorization: Bearer $DISPATCH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: application/json" \
+              -d @"$RUNNER_TEMP/relay_inputs.json" \
+              "https://api.github.com/repos/$RELAY_REPO/actions/workflows/craft-foods.yml/dispatches") || CODE="000"
+            if [ "$CODE" = "204" ] || [ "$CODE" = "200" ]; then break; fi
+            echo "接力第 $i 次返回 HTTP=$CODE，5s 后重试"
+            sleep 5
+          done
+          echo "接力 dispatch HTTP=$CODE"
+          if [ "$CODE" != "204" ] && [ "$CODE" != "200" ]; then
+            echo "::warning::接力失败 HTTP=$CODE；本次已正常制造，可手动重新触发继续"
+            head -c 300 "$RUNNER_TEMP/relay_resp.txt" 2>/dev/null || true
+          fi
+          exit 0
