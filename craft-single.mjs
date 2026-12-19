@@ -139,13 +139,15 @@ async function submitTx({ account, pub, signer, nonce, action }) {
 }
 async function confirmTx(txId) {
   const q = "query($t:TxId!){ transaction { transactionResult(txId:$t){ txStatus blockIndex exceptionNames } } }";
-  for (let i = 0; i < 15; i++) {
+  // 延长确认窗口：批量 stage 时链上区块生产(约8s/块)可能跟不上提交速度，
+  // 交易会在 staging 停留多个块。30s 窗口太短，误判 PENDING 导致整条接力链停工。
+  for (let i = 0; i < 45; i++) {
     try {
       const d = await gql(q, { t: txId });
       const r = d?.transaction?.transactionResult;
       if (r && ["SUCCESS", "FAILURE", "INVALID"].includes(r.txStatus) && r.blockIndex != null) return r;
     } catch (_) {}
-    if (i < 14) await new Promise((r) => setTimeout(r, 2000));
+    if (i < 44) await new Promise((r) => setTimeout(r, 2000));
   }
   return { txStatus: "PENDING" };
 }
@@ -222,11 +224,24 @@ async function main() {
       if (GAP_MS) await new Promise((r) => setTimeout(r, GAP_MS));
     }
     // 逐笔终态确认（只认 SUCCESS）
+    // PENDING 不再当致命错误：交易已 stage、nonce 连续，晚到的 PENDING 多数会 SUCCESS
+    // （实测那笔 PENDING 后来就是 SUCCESS）。若整批有未确认项，本批结束统一再等一轮，
+    // 仍 PENDING 才交棒重规划（下一 job 从链上重算，已到账自动扣除，不会重复造）。
     const blocks = new Set();
+    const stragglers = [];
     for (const p of pending) {
       const r = await confirmTx(p.txId);
       if (r.blockIndex != null) blocks.add(r.blockIndex);
+      if (r.txStatus === "PENDING") { stragglers.push(p); continue; }
       if (r.txStatus !== "SUCCESS") { failed = { ...p, result: r, doneSoFar: end }; break outer; }
+    }
+    if (stragglers.length) {
+      log({ level: "info", msg: "本批存在晚确认交易，二次复核", count: stragglers.length });
+      for (const p of stragglers) {
+        const r = await confirmTx(p.txId);
+        if (r.blockIndex != null) blocks.add(r.blockIndex);
+        if (r.txStatus !== "SUCCESS") { failed = { ...p, result: r, doneSoFar: end }; break outer; }
+      }
     }
     log({ level: "diag", batchIndex: start, txCount: pending.length, distinctBlocks: blocks.size,
           blocks: [...blocks].sort((a,b)=>a-b) });
@@ -240,6 +255,12 @@ async function main() {
   }
   const foods = await readFoods();
   log({ level: "result", msg: failed ? "提前停止" : "全部完成", done, total: todo.length, failed, foods });
+  // 只要本 todo 没做完（预算耗尽之外的异常中止，或确认超时），也要交棒，
+  // 由下一个 job 从链上重算续做。否则整条自接力链会静默断掉。
+  if (failed && done < todo.length) {
+    log({ level: "handoff", msg: "异常中止，交棒重规划", done, total: todo.length,
+          remaining: todo.length - done, failed });
+  }
 }
 
 main().catch((e) => { console.error("FATAL:", e?.stack || e); process.exit(1); });
