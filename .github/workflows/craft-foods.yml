@@ -22,6 +22,11 @@ name: 9C 食物收藏批量制造（先 Sweep 备料 + 链上自校准 + 自接�
 # ═══════════════════════════════════════════════════════════════════════════
 
 on:
+  # 重燃兜底：接力链若因任何原因静默断掉（如确认超时、平台丢 dispatch），
+  # 最多 10 分钟内有一个 schedule job 命中，从链上重算后续做。刻意错开 :00 高峰。
+  # 队列空时 job 会快速自跳过（NEED_CRAFT=false），空转成本极低。
+  schedule:
+    - cron: '6,16,26,36,46,56 * * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -192,8 +197,10 @@ jobs:
           SLOT_IN: ${{ inputs.slot }}
           NEED_CRAFT: ${{ steps.check.outputs.NEED_CRAFT }}
         run: |
-          if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$DRY_RUN" = "true" ]; then
-            echo "演练/非手动触发：不接力"; exit 0
+          # 只要不是 dry-run 就接力（schedule 重燃的 job 也必须能续链，
+          # 否则重燃一次跑完预算后再次静默断链，回到 8 小时无人发现的老问题）。
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "演练：不接力"; exit 0
           fi
           if [ "$NEED_CRAFT" != "true" ]; then
             echo "队列已空（全部完成）：不接力，任务结束"; exit 0
