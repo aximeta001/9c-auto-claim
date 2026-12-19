@@ -10,3 +10,5 @@ node_modules/
 data/snapshot.json
 data/craft_queue.json
 data/craft_plan.json
+data/sweep_queue.json
+data/sweep_plan.json

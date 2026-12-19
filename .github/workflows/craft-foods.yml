@@ -1,56 +1,62 @@
-name: 9C 食物收藏批量制造（链上自校准 + 自接力）
+name: 9C 食物收藏批量制造（先 Sweep 备料 + 链上自校准 + 自接力）
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 目标：按食物收藏需求批量制造食物。用户只需最后自己激活收藏。
+# 目标：先 sweep 普通关卡把「补齐全部食物收藏」的材料备足，再按收藏批量制造。
+# 用户只需最后自己激活收藏。备料把制造战线从约5h拉长到约14h，覆盖睡眠时间。
 #
-# 架构（完全不依赖 WorkBuddy / 任何外部闹钟，点一次自动跑到全部完成）：
-#   1) 每个 job 先读链上实时快照（食物库存/已激活收藏/材料/槽位/nonce）；
-#   2) 用幂等规划脚本算出「还差多少件」的队列——已到账的食物、已激活的
-#      收藏会自动扣除，因此重启/接力都不会重复制造，天然断点续接；
-#   3) 用单槽位「comb + rapid」捆绑批量制造（每笔交易=一个 action，逐笔
-#      SUCCESS 确认）；8 秒/笔是链的物理下限，单槽位即最优；
-#   4) 单 job 预算耗尽后在批次边界正常交棒，最后一个 step 用 workflow_dispatch
-#      触发自己，下一个 job 重新从链上校准，直到队列为空（全部完成）。
+# 架构（完全不依赖 WorkBuddy，点一次自动跑到全部完成）：
+#   每个 job：
+#    1) 解密 keystore -> .env；
+#    2) 链上实时快照（食物/收藏/材料/槽位/nonce）；
+#    3) 【备料】plan-sweep.py 算全量材料缺口 -> sweep-materials.mjs 复用 446 关
+#       的全套装备批量刷关卡补料（幂等：缺口为0则跳过）；
+#    4) 备料后重新快照 -> replan.py 幂等算「当前材料能造多少」队列；
+#    5) 单槽位 comb+rapid 捆绑批量制造，逐笔 SUCCESS 确认；
+#    6) 预算耗尽在批次边界交棒，末步 workflow_dispatch 触发自己，下个 job
+#       重新从链上校准（材料已到账、食物已到账会自动扣除），直到队列为空。
 #
-# 触发：只有 workflow_dispatch。dry_run 默认勾选（只预览不花材料）；
-#       真跑请取消勾选 dry_run。
+# 关键幂等性：备料缺口 = 全量需求 - 链上材料；制造队列 = 链上材料可造上限。
+# 两者每次 job 都从链上重算，已到账的材料/食物自动扣除，不会重复刷或重复造。
 #
-# 私钥：复用现有 keystore Secrets，仅在 runner 内临时解密成 .env（600），
-#       job 结束即销毁。不上传明文私钥。
+# 私钥：复用现有 keystore Secrets，runner 内临时解密成 .env（600），结束即销毁。
 # ═══════════════════════════════════════════════════════════════════════════
 
 on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: '默认勾选：只预览、不制造。要真跑请取消勾选'
+        description: '默认勾选：只预览不花材料/药水。真跑请取消勾选'
+        type: boolean
+        default: true
+      do_sweep:
+        description: '是否执行 Sweep 备料（真跑建议勾选）'
         type: boolean
         default: true
       budget_sec:
-        description: '单 job 制造预算秒数（留空=17400≈4.83h）。小于 job timeout，留余量给收尾和接力'
+        description: '单 job 制造预算秒数（留空=17400≈4.83h）'
         type: string
         default: ''
       gap_ms:
-        description: '笔间间隔毫秒（留空=200）'
+        description: '制造笔间间隔毫秒（留空=200）'
         type: string
         default: ''
       slot:
-        description: '制造槽位（默认 3，用户指定用消耗沙漏最少的那个）'
+        description: '制造槽位（默认3）'
         type: string
         default: '3'
 
 permissions:
   contents: read
-  actions: write   # 接力 step 调用 workflow_dispatch REST API 必需
+  actions: write
 
 concurrency:
-  group: 9c-craft-foods        # 独立组：不与其它自动化共用，同组只留 1 个 running
+  group: 9c-craft-foods
   cancel-in-progress: false
 
 jobs:
   craft:
     runs-on: ubuntu-latest
-    timeout-minutes: 360        # 6h 上限；脚本预算 4.83h，留余量给收尾与接力 step
+    timeout-minutes: 360
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -64,10 +70,13 @@ jobs:
       - name: 安装依赖
         run: npm ci --omit=dev --no-audit --no-fund
 
-      - name: 准备 Python
+      - name: 准备 Python（含 scipy 用于整数规划）
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
+      - name: 安装 Python 依赖
+        run: pip install --quiet numpy scipy
 
       - name: 解密 keystore 生成 .env（仅本 runner 内，600 权限）
         env:
@@ -87,13 +96,47 @@ jobs:
           if [ -n "$NC_AVATAR" ]; then ARGS="$ARGS --avatar $NC_AVATAR"; fi
           node import-key.mjs $ARGS
 
-      - name: 链上实时快照
+      # ---------- 备料阶段 ----------
+      - name: 链上快照（备料前）
         run: |
           set -o pipefail
-          SNAP_OUT="$GITHUB_WORKSPACE/data/snapshot.json" node _snapshot.mjs 2>&1 | tee "$RUNNER_TEMP/snap.log"
+          SNAP_OUT="$GITHUB_WORKSPACE/data/snapshot.json" node _snapshot.mjs 2>&1 | tee "$RUNNER_TEMP/snap1.log"
           exit ${PIPESTATUS[0]}
 
-      - name: 幂等规划队列
+      - name: 计算 Sweep 备料计划
+        id: sweepplan
+        env:
+          DO_SWEEP: ${{ inputs.do_sweep }}
+        run: |
+          set -o pipefail
+          python3 data/plan-sweep.py 2>&1 | tee "$RUNNER_TEMP/plan-sweep.log"
+          QLEN=$(python3 -c "import json;print(json.load(open('data/sweep_plan.json'))['txCount'])")
+          echo "sweepTxCount=$QLEN" >> "$GITHUB_OUTPUT"
+          echo "备料计划：$QLEN 笔 sweep"
+
+      - name: Sweep 批量备料（复用446关全套装备）
+        if: steps.sweepplan.outputs.sweepTxCount != '0' && inputs.do_sweep == true
+        env:
+          DRY: ${{ inputs.dry_run }}
+        run: |
+          set -o pipefail
+          EXTRA="--queue data/sweep_queue.json"
+          if [ "$DRY" = "true" ]; then EXTRA="$EXTRA --dry-run"; else EXTRA="$EXTRA --execute"; fi
+          echo "运行参数: $EXTRA"
+          node sweep-materials.mjs $EXTRA 2>&1 | tee "$RUNNER_TEMP/sweep.log"
+          exit ${PIPESTATUS[0]}
+
+      - name: 备料后重新快照
+        if: steps.sweepplan.outputs.sweepTxCount != '0' && inputs.do_sweep == true && inputs.dry_run == false
+        run: |
+          # 等几秒让链条打包，再重新读快照，让制造队列用上新补的材料
+          sleep 12
+          set -o pipefail
+          SNAP_OUT="$GITHUB_WORKSPACE/data/snapshot.json" node _snapshot.mjs 2>&1 | tee "$RUNNER_TEMP/snap2.log"
+          exit ${PIPESTATUS[0]}
+
+      # ---------- 制造阶段 ----------
+      - name: 幂等规划制造队列（备料后）
         run: |
           set -o pipefail
           python3 data/replan.py 2>&1 | tee "$RUNNER_TEMP/replan.log"
@@ -106,10 +149,10 @@ jobs:
           echo "queueLen=$QLEN" >> "$GITHUB_OUTPUT"
           if [ "$QLEN" -le 0 ]; then
             echo "NEED_CRAFT=false" >> "$GITHUB_OUTPUT"
-            echo "链上校准结果：队列为空，全部食物已到账/材料已用尽，无需制造。"
+            echo "链上校准：队列为空，全部食物已到账/材料已用尽。"
           else
             echo "NEED_CRAFT=true" >> "$GITHUB_OUTPUT"
-            echo "链上校准结果：还需制造 $QLEN 件。"
+            echo "链上校准：还需制造 $QLEN 件。"
           fi
 
       - name: 批量制造（单槽位 comb+rapid 捆绑）
@@ -132,10 +175,10 @@ jobs:
       - name: 汇总规划
         if: always()
         run: |
-          echo "=== 规划元信息 ==="
-          cat data/craft_plan.json 2>/dev/null || echo "（无）"
+          echo "=== Sweep 计划 ==="; cat data/sweep_plan.json 2>/dev/null || echo "（无）"
+          echo "=== 制造规划 ==="; cat data/craft_plan.json 2>/dev/null || echo "（无）"
 
-      - name: 接力（触发下一个 job 继续校准+制造）
+      - name: 接力（触发下一个 job 继续校准+备料+制造）
         if: always()
         env:
           DISPATCH_TOKEN: ${{ secrets.NC_DISPATCH_TOKEN || github.token }}
@@ -143,13 +186,12 @@ jobs:
           RELAY_REF: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
           DRY_RUN: ${{ inputs.dry_run }}
+          DO_SWEEP: ${{ inputs.do_sweep }}
           BUDGET: ${{ inputs.budget_sec }}
           GAP: ${{ inputs.gap_ms }}
           SLOT_IN: ${{ inputs.slot }}
           NEED_CRAFT: ${{ steps.check.outputs.NEED_CRAFT }}
         run: |
-          # 只在「真跑 + 还需要制造 + 预算耗尽正常交棒」时接力。
-          # dry_run、队列已空、异常中止都不接力，避免空转刷 run。
           if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$DRY_RUN" = "true" ]; then
             echo "演练/非手动触发：不接力"; exit 0
           fi
@@ -161,10 +203,9 @@ jobs:
             echo "未检测到正常交棒标记（可能已全部造完或异常中止），不接力"; exit 0
           fi
           echo "检测到正常交棒，发起接力…"
-          # 用 jq 安全构造 inputs JSON，保持参数不丢
           python3 - <<'PY' > "$RUNNER_TEMP/relay_inputs.json"
           import json, os
-          d = {"dry_run": "false"}
+          d = {"dry_run": "false", "do_sweep": os.environ.get("DO_SWEEP", "true") == "true"}
           if os.environ.get("BUDGET"): d["budget_sec"] = os.environ["BUDGET"]
           if os.environ.get("GAP"): d["gap_ms"] = os.environ["GAP"]
           if os.environ.get("SLOT_IN"): d["slot"] = os.environ["SLOT_IN"]
@@ -185,7 +226,6 @@ jobs:
           done
           echo "接力 dispatch HTTP=$CODE"
           if [ "$CODE" != "204" ] && [ "$CODE" != "200" ]; then
-            echo "::warning::接力失败 HTTP=$CODE；本次已正常制造，可手动重新触发继续"
-            head -c 300 "$RUNNER_TEMP/relay_resp.txt" 2>/dev/null || true
+            echo "::warning::接力失败 HTTP=$CODE"
           fi
           exit 0
