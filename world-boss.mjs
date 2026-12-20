@@ -175,6 +175,29 @@ const STEADY_GAP_MS = Math.max(8000, Math.trunc(numArg("--steady-gap-ms", 16000)
 const RANK_PHASE_LEVEL = Math.max(1, Math.trunc(numArg("--rank-phase-level", 300)));
 const FORCE_RANK = args.includes("--force-rank");
 
+// ── 赛季开赛预热等待（用户 2026-12-20 新要求）──
+// 赛季起始块是确定的（38季=12214301），远场没必要每5分钟密集探测；临近开赛才高频轮巡。
+// 两层配合：
+//   · workflow gate 层：远场（距开始 > FAR_SKIP_BLOCKS）整个 job 秒退、不 checkout/不解密钥；
+//     近场（≤ NEAR_WINDOW_BLOCKS）才拉起 watch。
+//   · 脚本层 --wait-start：进入后若赛季尚未开（raidId 读不到），按剩余块数分档轮询：
+//       距开始 > NEAR_WINDOW_BLOCKS → 每 FAR_GAP_MS 探测（低频，默认60s）；
+//       距开始 ≤ NEAR_WINDOW_BLOCKS → 每 NEAR_GAP_MS 探测（默认15s，用户要求）；
+//       一旦读到 raidId（开赛）→ 立即切入三档战斗，无缝衔接，不错过开赛。
+const WAIT_START = args.includes("--wait-start");
+// 赛季起始块（0=未知/不启用预热判定，仅靠 raidId 自身；由 workflow 注入）。
+const SEASON_START_BLOCK = Math.max(0, Math.trunc(numArg("--season-start-block", 0)));
+// 近场窗口块数：8s/块 → 15分钟≈112块。默认 120 块 ≈ 16 分钟，确保进窗口后有时间拉起 watch。
+const NEAR_WINDOW_BLOCKS = Math.max(1, Math.trunc(numArg("--near-window-blocks", 120)));
+// 远场"直接跳过"阈值块数：距开始超过它，连预热都不做（gate 层用；脚本层也据此低频）。
+const FAR_SKIP_BLOCKS = Math.max(NEAR_WINDOW_BLOCKS, Math.trunc(numArg("--far-skip-blocks", 100000)));
+const NEAR_GAP_MS = Math.max(1000, numArg("--near-gap-ms", 15000));   // 近场每15秒轮巡（用户要求）
+const FAR_GAP_MS = Math.max(1000, numArg("--far-gap-ms", 60000));     // 远场低频兜底
+// 开赛诊断：过了起始块仍读不到 raidId 达此块数就告警（自愈诊断，默认 60 块≈8分钟）
+const START_DIAG_BLOCKS = Math.max(1, Math.trunc(numArg("--start-diag-blocks", 60)));
+// 预热独立预算（秒）：与战斗预算分开计，避免预热吃掉蹲守时间。默认30分钟足够覆盖近场窗口。
+const MAX_PREWARM_MS = Math.max(10, numArg("--max-prewarm-seconds", 30 * 60)) * 1000;
+
 // 历史 raid7 SUCCESS 模板（block 11704772，第35期；含符文槽配置——GraphQL 无法直读 Raid 槽）
 const TEMPLATE_RAW = "6475373a747970655f696475353a726169643775363a76616c7565736475313a6132303aac9d450c69df27ee290c90ec61c4b76154b0a21c75313a636c31363a3c07374778009e42bfa10a16854b5b3431363a3c07374778009e42bfa10a16854b5b3431363a124e4f4bdb116346bd68bcb86b8d301b31363a47695f4fb8c7a4449ca7c9b99891790b31363a6619635e7b72d3479fda8675f64a366e31363a12338ec56f2f2a499c1c1d5d8332666c6575313a656c31363a84afc54e6d44d840948afc3089a2479931363aeba24ec67f4e5c44acf718c40594835b31363a2a9b1888b279d449a8864952c340571431363aa44d5b8d516e95418c834092994f833631363a656ba3105d2d53419c2709151d1877c131363a78cc60679f7f1b49992732ed5b090eb731363a10279dce80a38b4390bbc01ab03ba71431363acf5f2258713bc94e943078cfa84e8cbc6575313a666c6575323a696431363a00af215d8453a9469c5196779a95bdd475313a706675313a726c6c75313a3075353a3130303437656c75313a3175353a3330303031656c75313a3375353a3130303535656c75313a3475353a3130303531656c75313a3675353a3130303532656c75313a3775353a3130303033656c75313a3875353a3130303536656c75313a3975353a313030313365656565";
 
@@ -214,14 +237,18 @@ function isConfirmedTerminal(r) {
 }
 
 // 扫货链：把一次 runOnce 的 out.result 归类，决定本次 job 是「硬停止」还是「继续蹲」。
-// 只有四类属于硬停止（停 job、不接力）：赛季级终态、装备首战未通关、用户手动演练、
-// 以及主动 dry-run。战斗成功 / 未定论 / 失败 / 等待升级 一律继续蹲守下一轮。
+// 只有四类属于硬停止（停 job、不接力）：赛季级终态、用户手动演练、主动 dry-run、300级停手。
+// 战斗成功 / 未定论 / 失败 / 等待升级 一律继续蹲守下一轮。
 // 干净拆成纯函数便于离线自测，防止又把"打一笔就停"的旧逻辑带回来。
-function watchStopCode(result) {
+// 第二参数 ctx（可选）：{ seasonStarted } —— 已确认开赛的节点抽风型 gap 不再硬停（自愈），继续蹲。
+function watchStopCode(result, ctx = {}) {
   const r = result || "";
-  // 赛季级终态：赛季末 / 赛季空档 / 赛季不符 / 死锁 —— 停，不接力。
-  // 注意："买满40"(purchase_cap) 已删除——漏洞模式不扣 NCG，且 rank 阶段需持续打。
-  if (/^(skip:(season_end|season_mismatch|gap)|skip:reward_deadlock|skip:rank_cap)/.test(r)) return "season_stop";
+  const seasonStarted = ctx.seasonStarted === true;
+  // 赛季级终态：赛季末 / 赛季不符 / 死锁 / 300级停手 —— 停，不接力。
+  // gap（空档）单独处理：未开赛时视为赛季空档硬停；但一旦本 job 已确认开赛，
+  // 之后的 gap 只可能是节点抽风（getRaidId 多节点暂未同步）→ 继续蹲，绝不因一次读不到就停。
+  if (/^(skip:(season_end|season_mismatch)|skip:reward_deadlock|skip:rank_cap)/.test(r)) return "season_stop";
+  if (r.startsWith("skip:gap")) return seasonStarted ? null : "season_stop";
   // 2026-12-20：300级停手（skip:rank_cap）——用户要求到300级停止，本季不再打，不接力。
   // 首战没打穿 S 级【不再硬停】：自动换9级剑重试，仍不达标也继续打（软校验），故归"继续蹲"。
   // 手工演练 / dry-run：不接力
@@ -255,18 +282,29 @@ async function getTip() {
   const d = await gqlRpc("{ nodeStatus { tip { index } } }");
   return BigInt(d.data.nodeStatus.tip.index);
 }
-// raidId 由区块号决定；赛季空档期会返回错误 → 返回 null
+// raidId 由区块号决定；赛季空档期会返回错误 → 返回 null。
+// 2026-12-20 自愈改造：旧版只读单点 statusRpc，任一节点抽风/滞后就会把"已开赛"误判成
+// "空档" → 整季不打（历史踩坑）。现跨 rpcUrls 多节点重试，任一节点读到即采信；
+// 并记录每个节点结果供诊断。blockIndex 必须作为 Long 传入（传 String 会报 Unable to convert）。
 async function getRaidId(blockIndex) {
-  try {
-    // 2026-11-22 修复：blockIndex 必须作为 Long 传入（数字/BigInt），
-    // 旧代码传 String 导致 GraphQL "Unable to convert to Long" 报错 → null → 误判赛季空档。
-    const d = await gql(CFG.statusRpc,
-      "query($b:Long!){ stateQuery { raidId(blockIndex:$b) } }", { b: Number(blockIndex) });
-    if (d.errors) return null;
-    const v = d.data?.stateQuery?.raidId;
-    return v == null ? null : Number(v);
-  } catch (_) { return null; }
+  const q = "query($b:Long!){ stateQuery { raidId(blockIndex:$b) } }";
+  const detail = [];
+  for (const url of CFG.rpcUrls) {
+    try {
+      const d = await gql(url, q, { b: Number(blockIndex) }, 12000);
+      if (d.errors) { detail.push(`${hostOf(url)}:err`); continue; }
+      const v = d.data?.stateQuery?.raidId;
+      if (v != null) return Number(v);
+      detail.push(`${hostOf(url)}:null`);
+    } catch (_) { detail.push(`${hostOf(url)}:fail`); }
+  }
+  RAIDS.lastProbe = detail.join(",");
+  return null;
 }
+// 短节点名，仅用于诊断日志（避免整条 URL 刷屏）
+function hostOf(url) { try { return new URL(url).hostname.split(".")[0]; } catch (_) { return "node"; } }
+// 自愈诊断用的进程内状态（单次 job 生命周期）
+const RAIDS = { lastProbe: "" };
 async function getAgentAddress(avatar) {
   const d = await gqlRpc("query($a:Address!){ stateQuery { avatar(avatarAddress:$a){ agentAddress } } }", { a: avatar });
   return d.data?.stateQuery?.avatar?.agentAddress || null;
@@ -617,6 +655,52 @@ function resetHealOnNewSeason(raidId) {
     HEAL.wantSword = false; HEAL.swordTried = false; HEAL.baselineForced = false;
   }
 }
+
+// ── 开赛预热等待（用户 2026-12-20）──
+// 根据 tip 与已知赛季起始块的差距分档轮询，等 raidId 真正可读（开赛）再返回。
+// 返回 { started:true, tip, raidId, waitedMs, probes } 表示可以开打；
+// 返回 { started:false, reason, ... } 表示本 job 预算内没等到开赛（交棒重燃）。
+// 关键：判定"开赛"只认 raidId 可读（多节点交叉验证），绝不靠 tip≥起始块就盲打——
+// 起始块是估算值，节点状态同步有滞后，盲打会失败浪费票。
+async function waitForSeasonStart(ctx, out, budgetMs) {
+  const started = Date.now();
+  let probes = 0, lastLogAt = 0, diagDone = false;
+  log({ level: "info", msg: "进入开赛预热等待（远场低频/近场15秒，读到 raidId 立即开打）",
+        seasonStartBlock: SEASON_START_BLOCK, nearWindowBlocks: NEAR_WINDOW_BLOCKS,
+        nearGapMs: NEAR_GAP_MS, farGapMs: FAR_GAP_MS, startDiagBlocks: START_DIAG_BLOCKS });
+  while (Date.now() - started < budgetMs) {
+    probes++;
+    const tip = await getTip().catch(() => null);
+    const raidId = tip != null ? await getRaidId(tip) : null;
+    if (raidId != null) {
+      log({ level: "info", msg: "预热完成：赛季已开赛（raidId 多节点确认），进入战斗",
+            tip: String(tip), raidId, probes, waitedSec: Math.round((Date.now() - started) / 1000) });
+      return { started: true, tip, raidId, probes, waitedMs: Date.now() - started };
+    }
+    const blocksLeft = tip != null && SEASON_START_BLOCK > 0 ? SEASON_START_BLOCK - Number(tip) : null;
+    const near = blocksLeft != null && blocksLeft <= NEAR_WINDOW_BLOCKS;
+    // 诊断：tip 已明显超过起始块却仍读不到 raidId → 醒目告警（既防误判空档，也防漏开赛）。
+    if (!diagDone && blocksLeft != null && blocksLeft < -START_DIAG_BLOCKS) {
+      diagDone = true;
+      log({ level: "warn", msg: "开赛诊断告警：tip 已过起始块较久但 raidId 仍读不到——请检查起始块配置/节点同步。继续多节点轮询，不盲打",
+            tip: String(tip), seasonStartBlock: SEASON_START_BLOCK, overBlocks: -blocksLeft,
+            nodeProbe: RAIDS.lastProbe });
+    }
+    const now = Date.now();
+    if (now - lastLogAt >= 60000 || probes === 1) {
+      log({ level: "info", msg: near ? "近场轮巡（15秒）等开赛" : "远场低频探测等开赛",
+            tip: tip != null ? String(tip) : null, blocksLeft,
+            estMin: blocksLeft != null && blocksLeft > 0 ? Math.round(blocksLeft * 8 / 60) : null,
+            near, probes, nodeProbe: RAIDS.lastProbe });
+      lastLogAt = now;
+    }
+    await sleepMs(near ? NEAR_GAP_MS : FAR_GAP_MS);
+  }
+  log({ level: "warn", msg: "预热等待预算耗尽仍未开赛，交棒重燃后再探（不盲打）",
+        probes, waitedSec: Math.round((Date.now() - started) / 1000), lastProbe: RAIDS.lastProbe });
+  return { started: false, reason: "prewarm_budget_exhausted", probes, waitedMs: Date.now() - started };
+}
+
 // 交易失败异常名诊断：识别装备/符文 GUID 失效等"可自愈"错误，返回建议动作。
 function diagnoseFailure(exceptionNames) {
   const s = (exceptionNames || []).filter(Boolean).join(",");
@@ -939,6 +1023,18 @@ async function main() {
   }
 
   if (WATCH) {
+    // ── 开赛预热（用户 2026-12-20）：远场低频、近场15秒，读到 raidId 立即开打 ──
+    // 仅 --wait-start 启用；独立预算，不计入战斗蹲守时间。预热耗尽则交棒重燃再探。
+    if (WAIT_START) {
+      const pre = await waitForSeasonStart(ctx, out, MAX_PREWARM_MS);
+      out.prewarm = pre;
+      if (!pre.started) {
+        out.handoff = "prewarm_timeout";
+        out.result = "prewarm_timeout（预热预算内未开赛，交棒重燃）";
+        console.log(JSON.stringify(out));
+        return;
+      }
+    }
     const started = Date.now();
     log({ level: "info", msg: "进入 WB 三档节奏蹲守（rush: boss<30 每8秒连打；steady: 30~50 每16秒；kill: boss≥50 盯升级；boss≥300 停手）",
           season: SEASON > 0 ? SEASON : "follow", gapMs: GAP_MS, rushGapMs: RUSH_GAP_MS,
@@ -950,6 +1046,9 @@ async function main() {
     let lastAttemptLevel = null;      // 上一轮尝试的 boss 等级 + 赛季，用于统计同一级连续失败
     let consecutiveFails = 0;
     let announcedPhase = null;        // 阶段切换只播报一次
+    // 自愈诊断：本 job 是否已确认开赛（读到过 raidId）。开赛后的 gap 视为节点抽风，不硬停。
+    let seasonStarted = out.prewarm?.started === true;
+    let consecutiveGap = 0;           // 开赛后连续读不到 raidId 的轮数（诊断用）
     while (Date.now() - started < MAX_WATCH_MS) {
       rounds++; out.round = rounds;
       // 每轮重置易变字段，避免上一轮残留污染本轮判定。
@@ -979,7 +1078,23 @@ async function main() {
           log({ level: "info", msg: `阶段切换：${phaseLabel}`, bossLevel: bossNow, phase });
           announcedPhase = phase;
         }
-        const stop = watchStopCode(out.result);
+        // 自愈：一旦读到 raidId 就锁定"已开赛"，后续 gap 只按节点抽风处理，绝不硬停。
+        if (raidNow != null && !seasonStarted) {
+          seasonStarted = true; consecutiveGap = 0;
+          log({ level: "info", msg: "自愈：本 job 确认赛季已开赛，后续若短暂读不到 raidId 将视为节点抽风继续蹲", raidId: raidNow });
+        }
+        // 开赛后连续 gap 诊断：节点抽风致读不到 raidId → 告警 + 继续蹲（不硬停、不盲打）。
+        if (out.result && out.result.startsWith("skip:gap") && seasonStarted) {
+          consecutiveGap++;
+          if (consecutiveGap === 1 || consecutiveGap % 10 === 0) {
+            log({ level: "warn", msg: "开赛后读不到 raidId（疑似节点抽风），继续多节点重试不硬停",
+                  consecutiveGap, tip: String(out.status?.tip ?? ""), nodeProbe: RAIDS.lastProbe });
+          }
+        } else if (raidNow != null) {
+          consecutiveGap = 0;
+        }
+
+        const stop = watchStopCode(out.result, { seasonStarted });
         if (stop) {
           out.handoff = "none"; out.stopReason = stop;
           log({ level: "info", msg: "硬停止，本 job 结束且不接力", reason: stop, result: out.result });
@@ -1119,7 +1234,9 @@ function selfTest() {
   ok("watch-状态未初始化继续", watchStopCode("skip:uninit") === null);
   ok("watch-买满40不再硬停", watchStopCode("skip:purchase_cap") === null);
   ok("watch-赛季末硬停", watchStopCode("skip:season_end") === "season_stop");
-  ok("watch-赛季空档硬停", watchStopCode("skip:gap") === "season_stop");
+  ok("watch-赛季空档硬停(未开赛)", watchStopCode("skip:gap") === "season_stop");
+  ok("watch-开赛后gap不硬停(自愈)", watchStopCode("skip:gap", { seasonStarted: true }) === null);
+  ok("watch-开赛后赛季末仍硬停", watchStopCode("skip:season_end", { seasonStarted: true }) === "season_stop");
   ok("watch-死锁硬停", watchStopCode("skip:reward_deadlock（...）") === "season_stop");
   ok("watch-300级停手硬停", watchStopCode("skip:rank_cap（...）") === "season_stop");
   ok("watch-首战未达S级改软校验继续", watchStopCode("首战未达S级（x）——自愈换剑重试，不停止") === null);
@@ -1205,6 +1322,14 @@ function selfTest() {
   ok("claimable boss=195时无引子(195<195不成立)", claimableLevels([{level:195,claimed:false}],195).length === 0);
   ok("claimable 已领的不算引子", claimableLevels([{level:190,claimed:true}],198).length === 0);
   ok("claimable 空记录返回空", claimableLevels([],198).length === 0);
+
+  // 2026-12-20 开赛预热/分层轮巡常量与自愈断言。
+  ok("预热近场间隔=15秒", NEAR_GAP_MS === 15000);
+  ok("预热远场间隔=60秒", FAR_GAP_MS === 60000);
+  ok("近场窗口=120块(≈16分钟)", NEAR_WINDOW_BLOCKS === 120);
+  ok("赛季38起始块=12214301", SEASON_START_BLOCK === 0 || SEASON_START_BLOCK === 12214301);
+  ok("hostOf 提取短节点名", hostOf("https://heimdall6.9capi.com/graphql") === "heimdall6");
+  ok("默认未启用wait-start", WAIT_START === false);
 
   console.log(JSON.stringify({ selfTest: { pass, fail, ok: fail === 0 } }));
   if (fail > 0) process.exit(1);

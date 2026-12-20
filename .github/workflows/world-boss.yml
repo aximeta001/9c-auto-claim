@@ -34,8 +34,16 @@ name: 9C World Boss 自动战斗 (Heimdall)
 #   接力：job 守满预算（默认 5.5h < 6h 上限）打印 {"handoff":"budget_exhausted"}，
 #         末尾 step 用 workflow_dispatch REST API 即时刻下一个 job，concurrency 组串行无缝。
 #         新 job 水位从 0 起、靠链上 latestBossLevel 接续，赛季切换自动归零，不会卡级。
-#   停止（仅硬停止才不接力）：赛季末 / 赛季空档 / 死锁 / 300级停手。
-#         战斗成功 / 未定论 / 单笔失败 / 未升级 / 首战未达S级 一律继续蹲。
+#   开赛预热（用户 2026-12-20）：赛季起始块确定（38季=12214301）。gate 层分层——
+#     远场（距开赛>近场窗口≈16分钟）整个 job 秒退（只一次curl，不checkout/不解密钥，成本近零），
+#     近场才拉起 watch；脚本 --wait-start 近场每15秒轮巡、远场低频，读到 raidId 立即开打，
+#     不错过开赛、也不在空档期密集探测。起始块可用 repo variable NC_WB_SEASON_START 覆盖。
+#   自愈诊断（用户 2026-12-20，防"赛季开始了还不开始"）：
+#     · getRaidId 跨3节点重试，杜绝单点抽风误判空档；过起始块仍读不到会醒目告警；
+#     · 一旦本 job 确认开赛，之后的 gap 只按节点抽风处理、继续多节点重试，绝不硬停；
+#     · 预热预算耗尽交棒重燃再探；开赛后连续 gap 每10轮告警一次。
+#   停止（仅硬停止才不接力）：赛季末 / 赛季不符 / 死锁 / 300级停手。
+#         战斗成功 / 未定论 / 单笔失败 / 未升级 / 首战未达S级 / 开赛后短暂gap 一律继续蹲。
 #   保险：schedule 每 5 分钟只作「接力链意外断裂时重新点火」，默认走漏洞模式。
 #
 # 交易终态只认 SUCCESS / FAILURE / INVALID 且须带 blockIndex（跨节点复核，杜绝伪 INVALID）。
@@ -86,19 +94,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360       # > 5.5h 蹲守预算，< GitHub 单 job 6h 上限
     steps:
-      # ── 前置闸门：先用一次 curl 查 tip，未到 arm_block 就整个 job 秒退 ──
-      - name: 按启动区块探测是否进入作战窗口
+      # ── 前置闸门（2026-12-20 分层探测）：远场秒退省成本，近场才拉起 watch ──
+      # 赛季起始块确定（38季=12214301），无需在整个空档期每5分钟都 checkout+装依赖+解密密钥。
+      #   · 远场（距开赛 > NEAR_WINDOW 块）：整个 job 秒退，只做一次 curl，成本近零；
+      #   · 近场（距开赛 ≤ NEAR_WINDOW 块 ≈16分钟）或已开赛：放行，脚本用 --wait-start 15秒轮巡接开赛；
+      #   · 显式 arm_block（应急）优先：仍按 tip≥arm_block 放行。
+      - name: 分层探测是否进入作战窗口
         id: gate
         env:
           EVENT: ${{ github.event_name }}
           DRY: ${{ inputs.dry_run }}
           ARM_BLOCK: ${{ inputs.arm_block }}
+          SEASON_START: ${{ vars.NC_WB_SEASON_START }}
+          NEAR_WINDOW: ${{ vars.NC_WB_NEAR_WINDOW }}
         run: |
           set -o pipefail
           AB="${ARM_BLOCK:-0}"
           case "$AB" in ''|*[!0-9]*) AB="0";; esac
-          echo "arm_block=$AB"
-          if [ "$AB" = "0" ]; then echo "armed=true" >> "$GITHUB_OUTPUT"; echo "门控关闭（跟随模式）"; exit 0; fi
+          START="${SEASON_START:-12214301}"       # 赛季38起始块，可用 repo variable 覆盖
+          case "$START" in ''|*[!0-9]*) START="12214301";; esac
+          NEAR="${NEAR_WINDOW:-120}"              # 近场窗口块数（8s/块 → 120块≈16分钟）
+          case "$NEAR" in ''|*[!0-9]*) NEAR="120";; esac
+          echo "arm_block=$AB season_start=$START near_window=$NEAR"
           # 手工演练(dry_run=true)不设闸门，便于随时验证流程
           if [ "$EVENT" = "workflow_dispatch" ] && [ "$DRY" = "true" ]; then
             echo "armed=true" >> "$GITHUB_OUTPUT"; echo "手工演练：跳过区块闸门"; exit 0
@@ -109,12 +126,29 @@ jobs:
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["nodeStatus"]["tip"]["index"])' 2>/dev/null)
           echo "当前 tip=$TIP"
           if [ -z "$TIP" ]; then
-            echo "armed=true" >> "$GITHUB_OUTPUT"; echo "tip 探测失败，放行由脚本层兜底"; exit 0
+            echo "armed=true" >> "$GITHUB_OUTPUT"; echo "tip 探测失败，放行由脚本层多节点兜底"; exit 0
           fi
-          if [ "$TIP" -ge "$AB" ]; then
-            echo "armed=true" >> "$GITHUB_OUTPUT"; echo "tip($TIP) 已到启动区块($AB)"
+          # 显式 arm_block 优先（应急锁定某块才开）
+          if [ "$AB" -gt 0 ]; then
+            if [ "$TIP" -ge "$AB" ]; then
+              echo "armed=true" >> "$GITHUB_OUTPUT"; echo "tip($TIP) 已到显式 arm_block($AB)"
+            else
+              echo "armed=false" >> "$GITHUB_OUTPUT"; echo "tip($TIP) 距 arm_block($AB) 还有 $((AB-TIP)) 块，秒退"
+            fi
+            exit 0
+          fi
+          # 默认：按赛季起始块分层。blocksLeft = START - TIP
+          LEFT=$((START - TIP))
+          if [ "$LEFT" -gt "$NEAR" ]; then
+            echo "armed=false" >> "$GITHUB_OUTPUT"
+            echo "远场：距赛季开始还有 $LEFT 块（>$NEAR），本次秒退不拉起 watch（省依赖解密成本）"
           else
-            echo "armed=false" >> "$GITHUB_OUTPUT"; echo "tip($TIP) 距启动区块还有 $((AB - TIP)) 块，本次秒退"
+            echo "armed=true" >> "$GITHUB_OUTPUT"
+            if [ "$LEFT" -gt 0 ]; then
+              echo "近场：距赛季开始仅 $LEFT 块（≤$NEAR），放行；脚本 --wait-start 15秒轮巡接开赛"
+            else
+              echo "已过起始块 $LEFT 块（或更晚）：放行；脚本多节点确认 raidId 后开打（不盲打）"
+            fi
           fi
 
       - name: 检出代码
@@ -165,6 +199,9 @@ jobs:
           WATCH_SEC: ${{ inputs.max_watch_seconds }}
           USE_FREE: ${{ inputs.use_free_ticket }}
           FORCE_RANK: ${{ inputs.force_rank }}
+          SEASON_START: ${{ vars.NC_WB_SEASON_START }}
+          NEAR_WINDOW: ${{ vars.NC_WB_NEAR_WINDOW }}
+          NEAR_GAP: ${{ vars.NC_WB_NEAR_GAP_MS }}
         run: |
           set -o pipefail
           EXTRA="--watch --gap-ms 15000"
@@ -173,12 +210,17 @@ jobs:
           if [ "$USE_FREE" = "true" ] && [ "$EVENT" != "schedule" ]; then EXTRA="$EXTRA --use-free-ticket"; fi
           # 300级停手：脚本默认 boss≥300 停手；仅显式勾选 force_rank 才 --force-rank 启动 rank 连续打。
           if [ "$FORCE_RANK" = "true" ]; then EXTRA="$EXTRA --force-rank"; fi
+          START="${SEASON_START:-12214301}"; case "$START" in ''|*[!0-9]*) START="12214301";; esac
+          NEAR="${NEAR_WINDOW:-120}"; case "$NEAR" in ''|*[!0-9]*) NEAR="120";; esac
+          NGAP="${NEAR_GAP:-15000}"; case "$NGAP" in ''|*[!0-9]*) NGAP="15000";; esac
           if [ "$EVENT" = "workflow_dispatch" ] && [ "$DRY" = "true" ]; then
             EXTRA="$EXTRA --dry-run"
           else
             AB="${ARM_BLOCK:-0}"
             case "$AB" in ''|*[!0-9]*) AB="0";; esac
             EXTRA="$EXTRA --arm-block $AB"
+            # 开赛预热：远近场分层轮巡，读到 raidId 立即开打（演练不加，避免空档期空等）。
+            EXTRA="$EXTRA --wait-start --season-start-block $START --near-window-blocks $NEAR --near-gap-ms $NGAP"
           fi
           # 赛季：默认 auto=不传 --season，脚本自动跟随链上 raidId（跨赛季免改）。
           # 仅显式数字才锁定该赛季（应急/调试）。
