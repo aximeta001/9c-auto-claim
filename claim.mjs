@@ -55,7 +55,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { RawPrivateKey, Address } from "@planetarium/account";
 import { signTx, encodeSignedTx } from "@planetarium/tx";
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHmac } from "node:crypto";
 import { encode, decode, BencodexDictionary } from "@planetarium/bencodex";
 import { DailyReward, MEAD, fav, HEIMDALL_GENESIS_HASH } from "@planetarium/lib9c";
 
@@ -295,6 +295,62 @@ async function gqlRpc(query, variables = {}) {
 }
 
 function log(obj) { console.log(JSON.stringify({ ts: new Date().toISOString(), ...obj })); }
+
+// ---------------- WB 早期让车（用户 2026-12-20）----------------
+// 撞车根因：WB 脚本与 claim 共用同一 signer/私钥，但不同 GitHub 并发组，早期 boss<50 时
+// WB 每 8~16 秒连打一笔，与领日常/巡逻提交可能同块撞 nonce → 两边都失败。
+// 用户要求：撞车只在 WB 早期有意义，后期（boss≥50 盯升级、频率低）无需检测。
+// 方案：claim 提交前读链上当前 raidId + boss level，早期则【等待】让 WB 先打，单次上限 2 分钟。
+const WB_YIELD_ENABLE = !args.includes("--no-wb-yield");
+const WB_YIELD_MAX_SEC = Math.max(1, Math.trunc(numArg("--wb-yield-max-sec", 120))); // 单次让车上限2分钟
+const WB_YIELD_POLL_SEC = 8;                    // 每 8 秒复查一次 boss level
+const WB_EARLY_LEVEL = 50;                     // boss<50 = WB 早期（rush<30 + steady 30~50）
+const WB_RAID_CONST = "0x0000000000000000000000000000000000000015";
+const WB_STATUS_RPC = "https://heimdall6.9capi.com/graphql";
+function wbDerive(addrHex, s) {
+  const a = Address.fromHex(addrHex).toBytes();
+  const h = createHmac("sha1", Buffer.from(s, "utf8")).update(a).digest();
+  return "0x" + h.subarray(0, 20).toString("hex");
+}
+// 读 WB 当前 boss 等级。返回 {early, bossLevel, raidId} 或 null（读不到=不让车，正常领取）。
+async function wbEarlyState() {
+  try {
+    const d = await gql(WB_STATUS_RPC, "{ nodeStatus { tip { index } } }", {}, 12000);
+    const tip = Number(d.data?.nodeStatus?.tip?.index);
+    if (!Number.isFinite(tip)) return null;
+    const r = await gql(WB_STATUS_RPC,
+      "query($b:Long!){ stateQuery { raidId(blockIndex:$b) } }", { b: tip }, 12000);
+    const raidId = r.data?.stateQuery?.raidId;
+    if (r.errors || raidId == null) return null;   // 赛季空档 → 不让车
+    const bossAddr = wbDerive(WB_RAID_CONST, String(raidId));
+    const s = await gql(WB_STATUS_RPC,
+      "query($b:Address!){ stateQuery { worldBossState(bossAddress:$b){ level } } }",
+      { b: bossAddr }, 12000);
+    const lv = s.data?.stateQuery?.worldBossState?.level;
+    if (lv == null) return null;
+    const bossLevel = Number(lv);
+    return { early: Number.isFinite(bossLevel) && bossLevel >= 1 && bossLevel < WB_EARLY_LEVEL, bossLevel, raidId: Number(raidId) };
+  } catch (_) { return null; }   // 读不到就正常领取，绝不因让车逻辑卡住日常
+}
+// 让车：早期（boss<50）暂停本轮提交，等 WB 打一会儿。单次等待上限 WB_YIELD_MAX_SEC。
+// 返回 { yielded, state }：yielded=true 表示本轮应跳过提交、下轮重判。
+async function yieldForWbEarly(reward) {
+  if (!WB_YIELD_ENABLE || DRY) return { yielded: false, state: null };
+  const st0 = await wbEarlyState();
+  if (!st0 || !st0.early) return { yielded: false, state: st0 };
+  log({ level: "info", reward, msg: `WB 早期(boss ${st0.bossLevel}<${WB_EARLY_LEVEL})，让车暂停提交，避免撞 nonce` });
+  const deadline = Date.now() + WB_YIELD_MAX_SEC * 1000;
+  let st = st0;
+  while (st && st.early && Date.now() < deadline) {
+    await sleepMs(WB_YIELD_POLL_SEC * 1000);
+    st = await wbEarlyState();
+  }
+  const done = !st || !st.early;
+  log({ level: "info", reward, msg: done
+        ? `WB 已过早期(boss ${st?.bossLevel ?? "?"})，让车结束，恢复提交`
+        : `让车达上限 ${WB_YIELD_MAX_SEC}s 仍处早期(boss ${st.bossLevel})，恢复提交（不无限等）` });
+  return { yielded: false, state: st };  // 等待已执行完，本轮可继续提交（不跳过）
+}
 
 // ---------------- 解锁块缓存（供窗口早退） ----------------
 // 只缓存「下次可领取区块」这一个权威值，领取成功后该缓存自动失效：
@@ -1461,6 +1517,16 @@ function selfTest() {
     if (ok) pass++;
   } catch (e) { setActive(AVATARS[0]); console.log(`  多角色切换 FAIL ${e.message}`); }
 
+  // WB 早期让车（用户 2026-12-20）：derive 必须与 WB 脚本一致（HMACSHA1），边界常量正确。
+  {
+    total++;
+    const bossAddr = wbDerive(WB_RAID_CONST, "37");
+    // 与 world-boss.mjs 同款 derive：season37 boss 地址应为固定 40 位 hex。
+    const ok = /^0x[0-9a-f]{40}$/.test(bossAddr) && WB_EARLY_LEVEL === 50 && WB_YIELD_MAX_SEC === 120;
+    console.log(`  WB让车 derive=${bossAddr} 边界=${WB_EARLY_LEVEL} 上限=${WB_YIELD_MAX_SEC}s  ${ok ? "OK" : "FAIL"}`);
+    if (ok) pass++;
+  }
+
   console.log(`  self-test: ${pass}/${total} 通过`);
   process.exit(pass === total ? 0 : 1);
 }
@@ -1488,6 +1554,11 @@ async function readWatchSnapshot() {
 // done=false，由调用方按链上状态复核重提（stop 保留兼容，恒为 false）。
 async function watchClaim(reward, ctx, ub, snap) {
   const rec = { reward, typeId: TYPE_ID[reward], unblockBlock: Number(ub) };
+  // WB 早期让车：与 WB 共用 signer，早期 boss<50 时 WB 每8~16秒连打，
+  // 先等 WB 打一会儿（单次≤2分钟）再提交，避免同块撞 nonce 两边都失败。
+  // 让车在任何提交（含 sweep）之前执行。
+  const y = await yieldForWbEarly(reward);
+  if (y.state) rec.wbYield = { bossLevel: y.state.bossLevel, early: y.state.early };
   // AP 满时先 sweep 消耗，仅日常奖励。放在 DRY 分支之前，演练也能显示意图。
   // sweep 内部会 confirmTx 等到终态，随后这里重新 getNonce，避免与 sweep 撞 nonce。
   const ap = snap?.av?.actionPoint ?? null;

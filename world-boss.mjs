@@ -2,19 +2,23 @@
 /**
  * 9C World Boss (WB) 自动战斗 —— Heimdall，deployed to GitHub Actions.
  *
- * 策略（经用户 2026-11-20/21 确认，全部来自 Lib9c 源码 + 主网链上表核实）：
- *   · 两阶段策略（用户 2026-11-22 定，RANK_PHASE_LEVEL=300）：
- *     [kill] boss < 300 —— 击杀奖励阶段：源码 raid7 击杀奖励唯一触发条件
- *       `if (raiderState.LatestBossLevel < bossState.Level)`，发完把 latestBossLevel 更新到当前级。
- *       故盯 boss 等级，一升级立刻打、打完继续蹲下一级（扫货链），保证每级奖励不漏。
- *     [rank] boss >= 300 —— 伤害占比奖励阶段：奖励按伤害占比分，打得越多占比越高。
- *       不再判断等级、每轮连续打（连 boss 没升级也打），叠加水位不参与此阶段。
- *   · 扫货链（替代旧"打一笔就停等5分钟"）：进入 --watch 后进程内每 GAP_MS（默认 15s）轮询，
+ * 策略（经用户 2026-11-20/21 定、2026-12-20 大改，全部来自 Lib9c 源码 + 主网链上表核实）：
+ *   · 三档战斗节奏（用户 2026-12-20 定，替代旧两阶段）：
+ *     [rush]   boss < 30          —— 早期跳级快（实测1~20级约每级8~11秒），每8秒连续打一笔、不看升级，
+ *       确保不漏任何一级奖励（链上单地址物理上限=每块1笔≈8秒）。
+ *     [steady] 30 ≤ boss < 50     —— 每16秒打一笔、不看升级：降频避免"连续打频率过高数据异常"，
+ *       仍能覆盖每级（此区间每级约30秒）。
+ *     [kill]   boss ≥ 50          —— 击杀奖励阶段：源码 raid7 击杀奖励唯一触发条件
+ *       `if (raiderState.LatestBossLevel < bossState.Level)`。盯 boss 升级才打、水位防链上滞后重复打同一级。
+ *     [cap]    boss ≥ 300         —— 用户要求到300级【停手】，本季不再打 rank 阶段（后期自行规划次数）；
+ *       如需临时启动 300+ 战斗，传 --force-rank 进入 rank 连续打（伤害占比，不看等级）。
+ *   · 扫货链：进入 --watch 后进程内按档动态轮询（rush 8s / steady 16s / kill 15s），
  *     打完 SUCCESS 不退出、全程不断链。漏洞模式 p=true 不扣票/NCG，多打无所谓；本地水位
  *     handledLevel 只在 kill 阶段防链上滞后重复打同一级；预算耗尽 normal 交棒无缝续接。
- *     硬停止仅四类：赛季末 / 空档 / 死锁 / 装备首战未通关（买满40已删，见下）。
- *   · 门票：免费票优先（remainChallengeCount>=1 → PayNcg=false），用尽后 NCG 买票（PayNcg=true）。
- *     【不再有"买满40停止"】——漏洞模式 p=true 根本不扣 NCG，买满无意义，rank 阶段更需持续打；
+ *     硬停止仅四类：赛季末 / 空档 / 死锁 / 300级停手（买满40已删，见下）。
+ *   · 门票（用户 2026-12-20 改）：一律 NCG 买票（PayNcg=true，漏洞模式不扣票/NCG），
+ *     【脚本不碰免费票】，免费票留给用户自己打；仅 --use-free-ticket 才回退免费票优先。
+ *     【不再有"买满40停止"】——漏洞模式 p=true 根本不扣 NCG，买满无意义；
  *     票价护栏（读不到表/票价异常不买票）保留作安全网，防止漏洞万一失效时按异常票价扣费。
  *   · 首次入场水晶：由 raid7 action 服务端自动扣（entranceFee×level² crystal），脚本不额外构造。
  *   · 只打不领（2026-11-22 事故后铁律）：绝不提交任何 claim action——既不手动 claim
@@ -25,21 +29,22 @@
  *     本赛季37已因此死锁。故本脚本永远只提交 raid7，一个 claim 都不发。
  *   · 赛季：默认自动跟随链上当前 raidId（跨赛季无需改代码）；仅显式 --season N 才锁定。
  *   · 启动门控：tip < --arm-block 秒退（0=关闭门控）。
- *   · 装备（用户 2026-11-21 最终确认方案）：一律取【当前穿戴装备】= Heimdall
+ *   · 装备（用户 2026-12-20 大改）：默认【现场读当前穿戴】，与冒险/竞技场一致——
  *     avatar.inventory 中 equipped=true 的 6 件常规装备(武器/甲/腰带/项链/戒指×2)，
- *     气场固定取 itemId=10670003 (Barrage Aura, Lv11)，魔典固定取 itemId=10780009
- *     (SPD Gri(S), grade8) —— 这两件在背包里无 equipped 标记，故按 itemId 取最高等级实例。
- *     共 8 件 equipment。时装取 inventory.costumes 中 equipped=true 的 2 件。
- *     注：绝不再用 Mimir itemSlot(RAID) —— 那是旧赛季残留的 Surt 套装（用户实测"6件全错"）。
- *     气场/魔典 属 equipment(ValidateEquipmentsV3)，非 costume。
+ *     气场按 itemId=10670003 (Barrage Aura) 取最高级实例，魔典按 itemId=10780009 (SPD Gri(S)) 取最高级实例，
+ *     共 8 件 equipment。时装取 equipped=true 的 1~2 件（有 1 件被卖→空一个无所谓，不强求2件）。
+ *     绝不再复用上赛季 SUCCESS 模板的 c/e/r/f——那套含已卖时装，是"战斗没开始"的根因之一；
+ *     --use-success-template 可应急回退。现场读取失败/不全 → 复用上期 LOADOUT_BASELINE 基线（自愈，不卡住）。
  *     符文沿用【上赛季 SUCCESS 模板】槽位——冒险/Raid 两模式符文不通用，绝不用实时冒险符文。
- *     任何装备读取不全则保守停手。装备对错的唯一裁决是"首战 S 级通关"：
- *     打不出 S 级即停手（用户："第一次没通关说明装备错了"）。
- *   · 首战S级通关校验：首场打完读战斗得分 highScore，必须【精确≥】S_CLEAR_SCORE
- *     (18,771,857,028 = boss全5波HP和，用户截图实测S级分数)才算通关；否则立即停手。
- *     得分读自 Mimir(worldBossRaider.highScore=Long 64位，精确)；Heimdall 的 highScore
- *     是32位Int会溢出，【绝不用"溢出"当通关】——因 wave4 累计67.7亿也溢出，
- *     会把"打过wave4没过wave5"误判通关。拿不到精确值一律保守停手，不买票不继续。
+ *   · 首战S级通关校验（用户 2026-12-20 改软校验 + 自愈）：首场打完读 highScore，
+ *     达到 S 级门槛即通关继续；不达标 → 自愈：自动把爆伤武器 20160001 换成 9 级剑 10191000
+ *     重试一轮；换剑后仍不达标 → 按用户要求【继续打、不停止】（软校验，绝不硬停手）。
+ *     S 级门槛 13,971,857,028(本赛季新值) / 18,771,857,028(上赛季值)，出现任一即达标，
+ *     统一取较低者 139.7亿 判定。得分读自 Mimir(worldBossRaider.highScore=Long 64位，精确)；
+ *     Heimdall 的 highScore 是32位Int会溢出，【绝不用"溢出"当通关】。
+ *   · 自愈（用户铁律"战斗没开始要自己修复、不要一直等"）：derive 已按 Lib9c 用 HMACSHA1；
+ *     装备读取失败回退基线；交易失败读异常名诊断——装备/符文 GUID 失效则下轮强制现场重读，
+ *     击杀奖励 InvalidClaimException 死锁则停手。
  *
  * 运行时护栏（防止理解偏差浪费水晶/NCG）：
  *   · cachedSheet(WorldBossListSheet) 校验当前赛季 ticket_price=1、additional=0、max=40 才允许买票；
@@ -100,9 +105,12 @@ const SEASON_DEFAULT = 0;
 const TICKET_PRICE_EXPECT = 1;
 const ADDITIONAL_PRICE_EXPECT = 0;
 const MAX_PURCHASE_EXPECT = 40;
-// S级通关门槛：boss900001 全5波HP之和（用户截图实测战斗得分，精确匹配）。
-// 首场 highScore >= 此值 = 打穿全部 wave = S级通关；否则视为装备错误，停手。
-const S_CLEAR_SCORE = 18771857028;
+// S级通关门槛（用户 2026-12-20 确认）：图片实测 13,971,857,028(139.7亿) 是本赛季新值，
+// 上赛季为 18,771,857,028(187亿)。用户原话「出现这两个数字其中之一基本可判定达到S级」。
+// 取较低者 139.7亿 为门槛：新赛季打到达标，旧赛季187亿也≥此门槛，两种情况都覆盖。
+// 首场 highScore >= 此值 = 打穿全部 wave = S级通关（软校验，详见 judgeFirstBattleClear）。
+const S_CLEAR_SCORE = 13971857028;
+const S_CLEAR_SCORE_PREV = 18771857028;
 // 赛季末保留余量：tip 超过 end - END_BUFFER 就停止开新战斗（避免打空、浪费票）
 const END_BUFFER = 1;
 // ── 旧基线快照（仅供日志参照，不用于拦截）──
@@ -152,9 +160,20 @@ const MAX_WATCH_MS = Math.max(10, numArg("--max-watch-seconds", 330 * 60)) * 100
 // 扫货链：同一 boss 等级连续战斗失败(FAILURE/INVALID)达此次数就跳过该级、等下次升级，
 // 防止漏洞模式下对同一级无限重刷失败交易（虽不扣票/NCG，仍白耗 gas 与 runner 时间）。
 const MAX_LEVEL_RETRY = Math.max(1, Math.trunc(numArg("--max-level-retry", 3)));
-// 两阶段分界（用户 2026-11-22 定）：boss < 300 击杀奖励阶段（盯 boss 升级才打，保证每级奖励）；
-// boss >= 300 伤害占比阶段（不判断等级、连续打，打得越多伤害占比越高、分得排名奖励）。
+// ── 战斗节奏分档（用户 2026-12-20 最终确认）──
+// 早期等级跳得快（实测赛季37：1~20级约每级8~11秒），必须连续打才不漏级；
+// 但连续打频率太高数据会异常，故分三档逐步降频。后期升级慢，维持盯升级即可。
+//   [rush]   boss < 30   —— 连续打，每 8 秒一笔（链上单地址物理上限），不看是否升级
+//   [steady] 30 ≤ boss < 50 —— 每 16 秒一笔，不看是否升级（降频避免数据异常）
+//   [kill]   boss ≥ 50   —— 盯 boss 升级才打，GAP_MS 轮询（后期升级慢，无需连续）
+const RUSH_LEVEL = Math.max(1, Math.trunc(numArg("--rush-level", 30)));
+const STEADY_LEVEL = Math.max(1, Math.trunc(numArg("--steady-level", 50)));
+const RUSH_GAP_MS = Math.max(8000, Math.trunc(numArg("--rush-gap-ms", 8000)));    // 早期连续打
+const STEADY_GAP_MS = Math.max(8000, Math.trunc(numArg("--steady-gap-ms", 16000))); // 中期降频
+// 300 级停手线（用户 2026-12-20 新要求）：boss 达到 300 立即停手，不再打 rank 阶段。
+// 用户后期自行规划次数；如需临时启动 300+ 战斗，传 --force-rank 强制开启 rank 连续打。
 const RANK_PHASE_LEVEL = Math.max(1, Math.trunc(numArg("--rank-phase-level", 300)));
+const FORCE_RANK = args.includes("--force-rank");
 
 // 历史 raid7 SUCCESS 模板（block 11704772，第35期；含符文槽配置——GraphQL 无法直读 Raid 槽）
 const TEMPLATE_RAW = "6475373a747970655f696475353a726169643775363a76616c7565736475313a6132303aac9d450c69df27ee290c90ec61c4b76154b0a21c75313a636c31363a3c07374778009e42bfa10a16854b5b3431363a3c07374778009e42bfa10a16854b5b3431363a124e4f4bdb116346bd68bcb86b8d301b31363a47695f4fb8c7a4449ca7c9b99891790b31363a6619635e7b72d3479fda8675f64a366e31363a12338ec56f2f2a499c1c1d5d8332666c6575313a656c31363a84afc54e6d44d840948afc3089a2479931363aeba24ec67f4e5c44acf718c40594835b31363a2a9b1888b279d449a8864952c340571431363aa44d5b8d516e95418c834092994f833631363a656ba3105d2d53419c2709151d1877c131363a78cc60679f7f1b49992732ed5b090eb731363a10279dce80a38b4390bbc01ab03ba71431363acf5f2258713bc94e943078cfa84e8cbc6575313a666c6575323a696431363a00af215d8453a9469c5196779a95bdd475313a706675313a726c6c75313a3075353a3130303437656c75313a3175353a3330303031656c75313a3375353a3130303535656c75313a3475353a3130303531656c75313a3675353a3130303532656c75313a3775353a3130303033656c75313a3875353a3130303536656c75313a3975353a313030313365656565";
@@ -202,12 +221,12 @@ function watchStopCode(result) {
   const r = result || "";
   // 赛季级终态：赛季末 / 赛季空档 / 赛季不符 / 死锁 —— 停，不接力。
   // 注意："买满40"(purchase_cap) 已删除——漏洞模式不扣 NCG，且 rank 阶段需持续打。
-  if (/^(skip:(season_end|season_mismatch|gap)|skip:reward_deadlock)/.test(r)) return "season_stop";
-  // 装备首战没打穿 S 级：装备错，停手（用户铁律，绝不硬打）
-  if (r.startsWith("首战未达S级")) return "first_battle_not_clear";
+  if (/^(skip:(season_end|season_mismatch|gap)|skip:reward_deadlock|skip:rank_cap)/.test(r)) return "season_stop";
+  // 2026-12-20：300级停手（skip:rank_cap）——用户要求到300级停止，本季不再打，不接力。
+  // 首战没打穿 S 级【不再硬停】：自动换9级剑重试，仍不达标也继续打（软校验），故归"继续蹲"。
   // 手工演练 / dry-run：不接力
   if (r.startsWith("dry-run")) return "dry_run";
-  return null; // 其余（SUCCESS / 未定论 / 未成功 / no_level_up / ticket_unsafe / uninit）继续蹲
+  return null; // 其余（SUCCESS / 未定论 / 未成功 / no_level_up / ticket_unsafe / uninit / 首战未达S级）继续蹲
 }
 
 // Lib9c Nekoyume.Action.AddressExtension.Derive(address, string):
@@ -405,28 +424,29 @@ function isFirstBattleOfSeason(latestBossLevel) {
   const n = Number(latestBossLevel || 0);
   return Number.isFinite(n) && n === 0;
 }
-// 判断首场是否达到 S 级通关：战斗得分必须【精确 ≥】S_CLEAR_SCORE。
+// 判断首场是否达到 S 级通关。
+// 达标条件（用户 2026-12-20）：highScore 命中已知的 S 级分数之一即算通关——
+//   本赛季新值 13,971,857,028(139.7亿) 或 上赛季 18,771,857,028(187亿)。
+// 取较低门槛 139.7亿：达到它即判 S 级（两个已知值都 ≥ 它，统一口径、不再纠结精确值）。
 //
 // 关键（2026-11-21 修复）：绝不再用"字段溢出"当通关信号——
-//   wave4 累计 67.7亿、wave5 187亿都会让 32 位 Int 溢出，
-//   若"溢出=通关"则"打穿wave4没打过wave5"会被误判通关并继续买票。
-// 现在只认精确 64 位值；读不到（ok:false）一律判未通关 → 保守停手。
+//   wave4 累计 67.7亿、wave5 都会让 32 位 Int 溢出，
+//   若"溢出=通关"则"打穿wave4没打过wave5"会被误判通关。
+// 现在只认精确 64 位值（Mimir Long）或 32 位内的可信小值；读不到（ok:false）判未通关。
 function judgeFirstBattleClear(hs) {
   if (!hs || hs.ok === false) {
-    return { clear: false, reason: `无法取得精确得分，保守停手（${hs?.reason || "读取失败"}）`, hs };
+    return { clear: false, reason: `无法取得精确得分，按未达标处理（${hs?.reason || "读取失败"}）`, hs };
   }
   if (hs.value == null || !Number.isFinite(Number(hs.value))) {
-    return { clear: false, reason: "得分值缺失/非法，保守停手", hs };
+    return { clear: false, reason: "得分值缺失/非法，按未达标处理", hs };
   }
   const v = Number(hs.value);
-  // 26亿～187亿这段若来自 Heimdall Int 是不可信的（其实已被溢出拦截，这里再兜一层）：
-  // 只有 Mimir Long 或 <21.47亿 的 Heimdall Int 才会走到这里。
   const clear = v >= S_CLEAR_SCORE;
   return {
     clear,
     reason: clear
       ? `战斗得分 ${v} ≥ S级门槛 ${S_CLEAR_SCORE}，通关（来源 ${hs.source}）`
-      : `战斗得分 ${v} < S级门槛 ${S_CLEAR_SCORE}，未通关（装备可能错误，来源 ${hs.source}）`,
+      : `战斗得分 ${v} < S级门槛 ${S_CLEAR_SCORE}，未通关（来源 ${hs.source}）`,
     hs, score: v,
   };
 }
@@ -448,15 +468,20 @@ function decodeTemplate() {
   return { runeSlotInfos };
 }
 
-// 2026-11-22 用户要求：既然本季已手动打过第一次（装备/时装/符文已被链上验证），
-// 后续买票攻击【直接复用那笔 SUCCESS raid7 交易里的 c/e/r/f】，不再现场构造：
-//   · 100% 与"身上的装备"一致，杜绝装备/气场/魔典/符文现场拼装出错；
-//   · 每笔只改 p（是否 NCG 买票）与 id（16 随机字节），其余字节级沿用，链上校验必过。
-// 从 Mimir 取本角色最近一笔 SUCCESS 的 raid7 原始交易做模板（与 sweep-boss 同款做法）。
-const USE_SUCCESS_TEMPLATE = !args.includes("--no-success-template");
-// 2026-11-22：用户本季免费票（2 张）自己打，自动化这边只负责 NCG 买票部分。
-// --ncg-only 强制忽略剩余免费票，直接走 NCG 买票分支，避免与用户手动操作抢免费票/重复提交。
-const NCG_ONLY = args.includes("--ncg-only");
+// 装备来源优先级（用户 2026-12-20 改）：默认【现场读当前穿戴】，与冒险/竞技场一致——
+//   上赛季 SUCCESS 模板里的 c/e/r/f 含已卖时装，复用会失败（"战斗没开始"的根因之一）。
+//   现场读取有 baseline 兜底，既跟上换装/卖装，又不会卡住。
+//   SUCCESS 模板仅作应急：--use-success-template 显式开启（调试/现场读取整体异常时）。
+const USE_SUCCESS_TEMPLATE = args.includes("--use-success-template");
+// NCG 买票（漏洞模式 p=true）：用户 2026-12-20 明确「脚本不用免费票，直接买票，免费票留给自己」。
+// 故默认开启 NCG_ONLY（忽略剩余免费票，一律 p=true 买票）；仅 --use-free-ticket 显式回退免费票优先。
+// 漏洞模式 p=true 不扣票/NCG，买满 40 无意义，票价护栏保留作安全网。
+const NCG_ONLY = !args.includes("--use-free-ticket");
+
+// 换剑降级方案（用户 2026-12-20）：首战打不到 S 级时，把武器从「自定义+500爆伤」换成 9 级剑重试。
+// 爆伤武器 20160001 (.NET Guid) / 9级剑 10191000 lv9 (.NET Guid，链上实测最高级的那把)。
+const SWORD_CRIT_GUID = "cf5f2258713bc94e943078cfa84e8cbc";  // 20160001 当前穿戴爆伤武器
+const SWORD9_GUID = "fe3c53e29509664cabe6964fab317a07";      // 10191000 lv9 9级剑（背包最高级实例）
 async function resolveLoadoutFromMimir() {
   const q = `query($a:Address!){ transactions(filter:{avatarAddress:$a},take:60){
     items { blockIndex object { txStatus actions { typeId raw } } } } }`;
@@ -494,7 +519,16 @@ const REGULAR_EQUIP_TYPES = new Set(["WEAPON", "ARMOR", "BELT", "NECKLACE", "RIN
 //   costume   = equipped=true 的时装 (2 件)
 //   符文 = decodeTemplate() 上赛季 SUCCESS 模板槽（冒险/Raid 符文不通用，绝不用实时冒险符文）。
 // 绝不再用 Mimir itemSlot(RAID)：那是上赛季残留的 Surt 套装（用户实测"6件全错"）。
-// 任一装备不全 / 读不到 → 保守停手，绝不拿旧基线兜底浪费票。
+// 2026-12-20 用户要求：现场读取失败/不全时【复用上期基线】，绝不因读取问题卡住不打；
+//   时装允许 0~2 件（有 1 件被卖 → 空一个无所谓），符文恒用模板。
+// 自愈（用户铁律"出现战斗没开始要自己修复、不要一直等"）：读不到就回退基线，能打就打。
+function baselineLoadout(runeSlotInfos, reason) {
+  const equipmentIds = LOADOUT_BASELINE.equipments.map(h => Buffer.from(h, "hex"));
+  const costumeIds = LOADOUT_BASELINE.costumes.map(h => Buffer.from(h, "hex"));
+  log({ level: "warn", msg: "装备现场读取失败/不全，复用上期基线（自愈，不卡住）", reason,
+        equipments: equipmentIds.length, costumes: costumeIds.length, runeSlots: runeSlotInfos.length });
+  return { equipmentIds, costumeIds, runeSlotInfos, source: "baseline" };
+}
 async function resolveLoadout() {
   const { runeSlotInfos } = decodeTemplate();
   const q = `query($a:Address!){ stateQuery{ avatar(avatarAddress:$a){ inventory{
@@ -510,7 +544,7 @@ async function resolveLoadout() {
       if (inv) break;
     } catch (e) { lastErr = e.message; }
   }
-  if (!inv) throw new Error(`avatar.inventory 读取失败，拒绝构造以免用错装备浪费票：${String(lastErr || "无数据").slice(0, 120)}`);
+  if (!inv) return baselineLoadout(runeSlotInfos, `inventory 读取失败: ${String(lastErr || "无数据").slice(0, 100)}`);
 
   const eqs = inv.equipments || [];
   const cos = inv.costumes || [];
@@ -520,18 +554,32 @@ async function resolveLoadout() {
   const grimoire = eqs.filter(e => Number(e.id) === GRIMOIRE_ITEM_ID).sort((a, b) => (b.level || 0) - (a.level || 0))[0] || null;
   const costumes = cos.filter(c => c.equipped);
 
-  // 完整性护栏：装备不全则停手（宁可不打，也不用错装备浪费票）
+  // 2026-12-20 放宽护栏（自愈优先于"绝不用错装备"）：
+  //   · 常规装备不足6 / 气场或魔典缺失 → 复用基线对应项，缺几个补几个（能打就打）
+  //   · 时装 0~2 件均可（有 1 件被卖属正常，空着无所谓）；0 件时用基线时装
   const missing = [];
-  if (regular.length !== 6) missing.push(`常规装备=${regular.length}(期望6)`);
-  if (!aura) missing.push(`气场 id=${AURA_ITEM_ID} 缺失`);
-  if (!grimoire) missing.push(`魔典 id=${GRIMOIRE_ITEM_ID} 缺失`);
-  if (costumes.length !== 2) missing.push(`时装=${costumes.length}(期望2)`);
-  if (missing.length) throw new Error(`当前穿戴装备不完整(${missing.join("; ")})，拒绝构造以免用错装备浪费票`);
+  let useBaselineEquip = false;
+  if (regular.length !== 6) { missing.push(`常规装备=${regular.length}(期望6)`); useBaselineEquip = true; }
+  if (!aura) { missing.push(`气场 id=${AURA_ITEM_ID} 缺失`); useBaselineEquip = true; }
+  if (!grimoire) { missing.push(`魔典 id=${GRIMOIRE_ITEM_ID} 缺失`); useBaselineEquip = true; }
+  // 时装不做硬护栏：0~2 件都接受，仅作日志观测。
+  if (costumes.length > 2) missing.push(`时装=${costumes.length}(>2)`);
 
-  // UUID → .NET Guid 字节序（GraphQL itemId 为标准 UUID 字符串）
-  const equipmentIds = [...regular, aura, grimoire].map(e => uuidToDotnet(e.itemId));
-  const costumeIds = costumes.map(c => uuidToDotnet(c.itemId));
-  // 仅记录与已确认基线的差异供观测，不拦截、不影响构造。
+  // 装备主体：现场齐全用现场（8件），不全则整体复用基线装备（避免拼出无效组合）。
+  let equipmentIds;
+  if (useBaselineEquip) {
+    log({ level: "warn", msg: "现场装备不全，整体复用上期基线装备（自愈）", detail: missing.join("; ") });
+    equipmentIds = LOADOUT_BASELINE.equipments.map(h => Buffer.from(h, "hex"));
+  } else {
+    equipmentIds = [...regular, aura, grimoire].map(e => uuidToDotnet(e.itemId));
+  }
+  // 时装：现场穿戴优先（哪怕只有 1 件）；一件都没有才用基线。
+  let costumeIds = costumes.map(c => uuidToDotnet(c.itemId));
+  let costumeSource = "live";
+  if (costumeIds.length === 0) {
+    costumeIds = LOADOUT_BASELINE.costumes.map(h => Buffer.from(h, "hex"));
+    costumeSource = "baseline(现场无穿戴时装)";
+  }
   const eqSet = equipmentIds.map(b => b.toString("hex"));
   const coSet = costumeIds.map(b => b.toString("hex"));
   const vsBaseline = {
@@ -540,10 +588,45 @@ async function resolveLoadout() {
     newCostume: coSet.filter(x => !LOADOUT_BASELINE.costumes.includes(x)),
     missingCostume: LOADOUT_BASELINE.costumes.filter(x => !coSet.includes(x)),
   };
-  log({ level: "info", msg: "loadout=当前穿戴装备(6常规equipped+气场10670003+魔典10780009)+2时装+上赛季模板符文",
+  log({ level: "info", msg: "loadout=当前穿戴装备(6常规+气场+魔典)+时装(1~2件)+上赛季模板符文",
+        equipSource: useBaselineEquip ? "baseline" : "live", costumeSource,
         equipments: equipmentIds.length, costumes: costumeIds.length, runeSlots: runeSlotInfos.length,
-        aura: { id: aura.id, level: aura.level }, grimoire: { id: grimoire.id, level: grimoire.level }, vsBaseline });
-  return { equipmentIds, costumeIds, runeSlotInfos };
+        useBaselineEquip, missing, vsBaseline });
+  return { equipmentIds, costumeIds, runeSlotInfos, source: useBaselineEquip ? "baseline-equip" : "live" };
+}
+
+// 换剑降级：把武器从爆伤 20160001 换成 9 级剑 10191000（用户 2026-12-20：首战不达S级时试）。
+// 只替换装备数组里引爆伤 GUID 的那一项，其余字节不变；找不到爆伤武器则原样返回并标注。
+function swapToSword9(loadout) {
+  const crit = Buffer.from(SWORD_CRIT_GUID, "hex");
+  const sword9 = Buffer.from(SWORD9_GUID, "hex");
+  const idx = loadout.equipmentIds.findIndex(b => Buffer.isBuffer(b) && b.equals(crit));
+  if (idx < 0) return { ...loadout, swordSwapped: false, swordReason: "未找到爆伤武器20160001，无需/无法替换" };
+  const equipmentIds = loadout.equipmentIds.map((b, i) => (i === idx ? Buffer.from(sword9) : b));
+  return { ...loadout, equipmentIds, swordSwapped: true, swordReason: `已把20160001→10191000(lv9) @index${idx}` };
+}
+
+// ── 自愈状态机（用户 2026-12-20：战斗没开始要自己修复、不要一直等）──
+// 场景：首战 SUCCESS 但得分 < S 门槛 → 换剑重试一轮 → 仍不达标则继续打（软校验，不停止）。
+// 用 out 上的字段在 watch 轮次间传递意图（每轮 out 复用同一对象，易变字段在循环里重置）。
+//   HEAL.wantSword=true 表示"下一轮构造时换剑"；HEAL.swordTried 防止无限换剑循环。
+const HEAL = { wantSword: false, swordTried: false, baselineForced: false, lastSeason: null };
+function resetHealOnNewSeason(raidId) {
+  if (HEAL.lastSeason !== raidId) {
+    HEAL.lastSeason = raidId;
+    HEAL.wantSword = false; HEAL.swordTried = false; HEAL.baselineForced = false;
+  }
+}
+// 交易失败异常名诊断：识别装备/符文 GUID 失效等"可自愈"错误，返回建议动作。
+function diagnoseFailure(exceptionNames) {
+  const s = (exceptionNames || []).filter(Boolean).join(",");
+  if (/ItemDoesNotExist|InvalidEquipment|Equipment.*NotFound|Item.*NotFound|InvalidRune|Rune.*NotFound|RuneListNotFound|SlotRuneType|IsUsableSlot|InvalidCostume/i.test(s)) {
+    return { action: "refresh_loadout", reason: "装备/符文 GUID 失效（可能换装/分解），下轮强制现场重读装备" };
+  }
+  if (/InvalidClaimException|ClaimException/i.test(s)) {
+    return { action: "deadlock", reason: "击杀奖励领取死锁，本季无法继续" };
+  }
+  return { action: "generic", reason: "其它失败，继续蹲守下一轮重判" };
 }
 function buildRaidAction(loadout, payNcg) {
   const values = new BencodexDictionary([
@@ -619,21 +702,35 @@ function decide({ raidId, row, raider, boss, tip, season = SEASON, handledLevel 
 
   const bossLv = Number(boss.level);
   const chainLv = Number(raider.latestBossLevel || 0);
-  // ── 两阶段策略（用户 2026-11-22 定）──
-  // kill 阶段（boss < RANK_PHASE_LEVEL）：盯 boss 升级才打，保证每一级的击杀奖励不漏。
-  //   扫货链水位 handledLevel：本 job 内已提交过的等级即使链上 latestBossLevel 尚未同步，
-  //   也不重复提交同一级（等链上确认后再放开）。
-  // rank 阶段（boss >= RANK_PHASE_LEVEL）：伤害占比奖励，打得越多占比越高。不判断等级，
-  //   每轮连续打（连 boss 没升级也打），叠加水位会拦住连续打，故 rank 阶段不走等级门。
-  const phase = Number.isFinite(bossLv) && bossLv >= RANK_PHASE_LEVEL ? "rank" : "kill";
+
+  // ── 300 级停手线（用户 2026-12-20 新要求）──
+  // 默认 boss ≥ 300 立即停手，不再打 rank 伤害占比阶段（用户后期自行规划次数）。
+  // 仅显式 --force-rank 才进入 rank 连续打（应急/用户按需临时启动）。
+  if (Number.isFinite(bossLv) && bossLv >= RANK_PHASE_LEVEL && !FORCE_RANK) return {
+    ok: false, reason: `boss ${bossLv}≥${RANK_PHASE_LEVEL} 停手线——用户要求到300级停止战斗，本季不再打（--force-rank 可临时启动）`,
+    code: "rank_cap", bossLv, phase: "cap" };
+
+  // ── 三档战斗节奏（用户 2026-12-20 定）──
+  // [rush]   boss < 30           连续打，不看升级：早期跳级快，漏一级就少一份奖励
+  // [steady] 30 ≤ boss < 50      每16秒打，不看升级：降频避免数据异常，仍能覆盖每级
+  // [kill]   boss ≥ 50           盯升级才打：后期升级慢，无需连续，水位防链上滞后重复
+  // [rank]   boss ≥ 300 && FORCE_RANK  连续打（应急模式）
+  let phase;
+  if (!Number.isFinite(bossLv)) phase = "kill";
+  else if (bossLv >= RANK_PHASE_LEVEL && FORCE_RANK) phase = "rank";
+  else if (bossLv < RUSH_LEVEL) phase = "rush";
+  else if (bossLv < STEADY_LEVEL) phase = "steady";
+  else phase = "kill";
+  const continuous = phase === "rush" || phase === "steady" || phase === "rank";
+
   const latestLv = Math.max(chainLv, Number(handledLevel) || 0);
-  if (phase === "kill" && (!Number.isFinite(bossLv) || bossLv <= latestLv)) return {
+  if (!continuous && (!Number.isFinite(bossLv) || bossLv <= latestLv)) return {
     ok: false, reason: `击杀奖励阶段 boss 未升级（boss.level=${bossLv}, 链上latest=${chainLv}, 本地水位=${handledLevel}），等待`, code: "no_level_up",
     bossLv, latestLv, chainLv, phase };
 
-  // 门票策略：默认免费票优先；--ncg-only 时忽略免费票只用 NCG（漏洞模式 p=true 不扣票/NCG）。
-  // 票价护栏保留作安全网（读不到表/票价异常 → 不买票），但【不再有"买满40停止"】：
-  // 漏洞模式根本不消耗 NCG，买满无意义；rank 阶段更需要持续打，不能因 purchaseCount 停。
+  // 门票策略：默认 NCG 买票（漏洞模式 p=true 不扣票/NCG，免费票留给用户自己打）；
+  // 仅 --use-free-ticket 显式回退免费票优先。票价护栏保留作安全网（读不到/异常 → 不买票）。
+  // 【不再有"买满40停止"】——漏洞模式根本不消耗 NCG，买满无意义，rank 阶段更需持续打。
   const remain = Number(raider.remainChallengeCount || 0);
   const purchased = Number(raider.purchaseCount || 0);
   let payNcg, ticketMode;
@@ -644,11 +741,10 @@ function decide({ raidId, row, raider, boss, tip, season = SEASON, handledLevel 
       ok: false, reason: `票价护栏未通过（ticket_price=${row?.ticketPrice}, additional=${row?.additionalPrice}, max=${row?.maxPurchase}），不买票`, code: "ticket_unsafe", phase };
     payNcg = true; ticketMode = "ncg";
   }
+  const phaseLabel = { rush: "早期连续打", steady: "中期降频打", kill: "击杀奖励盯升级", rank: "伤害占比连续打" }[phase];
   return {
     ok: true, phase, code: "hit",
-    reason: phase === "rank"
-      ? `命中：伤害占比阶段 boss ${bossLv}≥${RANK_PHASE_LEVEL}，连续打（不看等级），${ticketMode}票`
-      : `命中：击杀奖励阶段 boss ${latestLv}→${bossLv} 升级，${ticketMode}票`,
+    reason: `命中：${phaseLabel} boss ${bossLv}（链上latest=${chainLv}, 水位=${handledLevel}），${ticketMode}票`,
     bossLv, latestLv, remain, purchased, payNcg, ticketMode,
   };
 }
@@ -694,8 +790,8 @@ async function runOnce(ctx, out, handledLevel = 0) {
     }
   }
 
-  // 装备来源（2026-11-22 用户确认）：本季已手动打过第一次，直接复用那笔 SUCCESS raid7
-  // 的 c/e/r/f（= 身上的装备），不再现场构造；仅当 Mimir 模板不可用才回退现场构造。
+  // 装备来源（用户 2026-12-20）：默认现场读当前穿戴（与冒险/竞技场一致），避免上赛季旧模板
+  // 含已卖时装导致"战斗没开始"。现场读取有 baseline 兜底；SUCCESS 模板仅 --use-success-template 应急。
   const isFirstBattle = isFirstBattleOfSeason(raider.latestBossLevel);
   let loadout, buildMode;
   if (USE_SUCCESS_TEMPLATE) {
@@ -707,11 +803,18 @@ async function runOnce(ctx, out, handledLevel = 0) {
     }
   }
   if (!loadout) { loadout = await resolveLoadout(); buildMode = "live-equip+tmpl-rune"; }
+  // 自愈：首战未达 S 级后，下一轮按换剑意图把爆伤武器换成 9 级剑重试。
+  if (HEAL.wantSword) {
+    loadout = swapToSword9(loadout);
+    buildMode += "+sword9";
+    out.swordSwap = { swapped: loadout.swordSwapped, reason: loadout.swordReason };
+    log({ level: "info", msg: "自愈：换剑重试（爆伤→9级剑）", ...out.swordSwap });
+  }
   const actionValue = buildRaidAction(loadout, d.payNcg);
   out.action = { typeId: TYPE_ID, payNcg: d.payNcg, ticketMode: d.ticketMode, build: buildMode,
                  isFirstBattle };
   log({ level: "info", msg: "构造 raid7 action 完成", payNcg: d.payNcg, ticketMode: d.ticketMode,
-        isFirstBattle });
+        isFirstBattle, buildMode });
 
   if (DRY) { out.result = "dry-run（未提交）"; return; }
   if (!ctx) throw new Error("缺少签名上下文");
@@ -732,28 +835,47 @@ async function runOnce(ctx, out, handledLevel = 0) {
     return;
   }
   if (result.txStatus !== "SUCCESS") {
-    out.result = `交易未成功（${result.txStatus}@block${result.blockIndex}）——本轮不重复提交，继续蹲等下次重判`;
+    // 自愈：诊断失败根因。装备/符文 GUID 失效 → 下轮强制现场重读；死锁 → 本季停手。
+    const diag = diagnoseFailure(result.exceptionNames);
+    out.failureDiag = diag;
+    if (diag.action === "refresh_loadout") {
+      HEAL.baselineForced = false; // 强制走现场重读（不用 SUCCESS 模板）
+      log({ level: "warn", msg: "自愈：交易失败诊断为装备/符文失效，下轮强制现场重读", ...diag });
+    }
+    if (diag.action === "deadlock") {
+      out.result = "skip:reward_deadlock（交易抛 InvalidClaimException，击杀奖励死锁）——本季无法继续";
+      return;
+    }
+    out.result = `交易未成功（${result.txStatus}@block${result.blockIndex}）——本轮不重复提交，继续蹲等下次重判（${diag.reason}）`;
     return;
   }
 
-  // 首战 S 级通关校验：打完第一场后读战斗得分，判定装备是否正确。
-  // 未通关（得分<S级门槛）→ 立即停手，不买票、不继续打。
+  // 首战 S 级通关校验（用户 2026-12-20 软校验）：
+  //   达 S 级 → 正常继续；
+  //   不达 S 级 → 若尚未换过剑：设换剑意图、下一轮用 9 级剑重试；换过仍不达标：继续打不停手。
   if (isFirstBattle && LOADOUT_GUARD) {
     const raiderAddr = derive(AVATAR, String(raidId));
     let judged = null;
-    // 首战成功后链上状态可能尚未同步，轮询到"拿到精确值"为止；始终读不到就保守停手。
     for (let attempt = 0; attempt < CFG.confirmTries; attempt++) {
       const hs = await readHighScore(raiderAddr, AVATAR);
       judged = judgeFirstBattleClear(hs);
-      if (hs.ok) break; // 拿到精确值即可判定；ok:false 则继续等节点同步，仍失败就停手
+      if (hs.ok) break; // 拿到精确值即可判定；ok:false 继续等节点同步
       await sleepMs(CFG.confirmIntervalMs);
     }
     out.firstBattleClear = judged;
     log({ level: "info", msg: "首战S级通关校验", ...judged });
     if (!judged.clear) {
-      out.result = `首战未达S级通关或无法确认，停手不继续（${judged.reason}）——绝不误判通关`;
+      if (!HEAL.swordTried) {
+        HEAL.swordTried = true;
+        HEAL.wantSword = true;
+        out.result = `首战未达S级（${judged.reason}）——自愈：下一轮换9级剑重试，不停止`;
+      } else {
+        HEAL.wantSword = false;
+        out.result = `首战未达S级且已换9级剑仍不达标（${judged.reason}）——按用户要求继续打，不停止`;
+      }
       return;
     }
+    HEAL.wantSword = false; // 已达标，清除换剑意图
   }
 
   out.result = "战斗提交成功（SUCCESS）";
@@ -818,38 +940,43 @@ async function main() {
 
   if (WATCH) {
     const started = Date.now();
-    log({ level: "info", msg: "进入 WB 两阶段蹲守（kill: boss<300 盯升级打；rank: boss≥300 连续打不看等级）",
-          season: SEASON > 0 ? SEASON : "follow", gapMs: GAP_MS, budgetSec: Math.round(MAX_WATCH_MS / 1000),
-          rankPhaseLevel: RANK_PHASE_LEVEL });
+    log({ level: "info", msg: "进入 WB 三档节奏蹲守（rush: boss<30 每8秒连打；steady: 30~50 每16秒；kill: boss≥50 盯升级；boss≥300 停手）",
+          season: SEASON > 0 ? SEASON : "follow", gapMs: GAP_MS, rushGapMs: RUSH_GAP_MS,
+          steadyGapMs: STEADY_GAP_MS, budgetSec: Math.round(MAX_WATCH_MS / 1000),
+          rankPhaseLevel: RANK_PHASE_LEVEL, forceRank: FORCE_RANK, ncgOnly: NCG_ONLY });
     let rounds = 0;
     let handledLevel = 0;             // 本地水位：kill 阶段已提交过的最高 boss 等级，防链上状态滞后重复打同一级
     let activeRaidId = null;          // 赛季切换后水位必须归零（新赛季 boss 从 1 级起，否则被旧水位永久卡住）
     let lastAttemptLevel = null;      // 上一轮尝试的 boss 等级 + 赛季，用于统计同一级连续失败
     let consecutiveFails = 0;
-    let announcedPhase = null;        // 阶段切换只播报一次（kill→rank）
+    let announcedPhase = null;        // 阶段切换只播报一次
     while (Date.now() - started < MAX_WATCH_MS) {
       rounds++; out.round = rounds;
       // 每轮重置易变字段，避免上一轮残留污染本轮判定。
       out.submitted = false; out.txId = undefined; out.txResult = undefined;
-      out.firstBattleClear = undefined; out.deadlock = undefined;
+      out.firstBattleClear = undefined; out.deadlock = undefined; out.failureDiag = undefined;
+      out.swordSwap = undefined;
       try {
         await runOnce(ctx, out, handledLevel);
 
         const raidNow = out.status?.raidId ?? null;
         if (activeRaidId !== raidNow) {
-          // 新赛季 / 首次拿到 raidId：水位归零，从头紧跟 boss 等级。
+          // 新赛季 / 首次拿到 raidId：水位归零，从头紧跟 boss 等级；自愈状态也按赛季重置。
           if (activeRaidId !== null) log({ level: "info", msg: "赛季切换，本地水位归零", from: activeRaidId, to: raidNow });
           activeRaidId = raidNow; handledLevel = 0; lastAttemptLevel = null; consecutiveFails = 0;
+          resetHealOnNewSeason(raidNow);
         }
 
         const bossNow = Number(out.status?.bossLevel || 0);
         const phase = out.decision?.phase || (Number.isFinite(bossNow) && bossNow >= RANK_PHASE_LEVEL ? "rank" : "kill");
         out.phase = phase;
         if (announcedPhase !== phase) {
-          log({ level: "info", msg: phase === "rank"
-                ? `进入伤害占比阶段（boss ${bossNow}≥${RANK_PHASE_LEVEL}）：不再判断等级，连续打`
-                : `击杀奖励阶段（boss ${bossNow}<${RANK_PHASE_LEVEL}）：盯 boss 升级逐級打`,
-                bossLevel: bossNow, phase });
+          const phaseLabel = { rush: `早期连续打（boss ${bossNow}<${RUSH_LEVEL}，每8秒）`,
+            steady: `中期降频打（boss ${bossNow} 在 ${RUSH_LEVEL}~${STEADY_LEVEL}，每16秒）`,
+            kill: `击杀奖励盯升级（boss ${bossNow}≥${STEADY_LEVEL}）`,
+            rank: `伤害占比连续打（--force-rank，boss ${bossNow}≥${RANK_PHASE_LEVEL}）`,
+            cap: `停手线（boss ${bossNow}≥${RANK_PHASE_LEVEL}，本季不再打）` }[phase] || phase;
+          log({ level: "info", msg: `阶段切换：${phaseLabel}`, bossLevel: bossNow, phase });
           announcedPhase = phase;
         }
         const stop = watchStopCode(out.result);
@@ -859,26 +986,30 @@ async function main() {
           break;
         }
 
-        // 战斗 SUCCESS：kill 阶段把该等级写入本地水位，下一轮只追更高的 boss 等级；
-        // rank 阶段不靠水位（decide 在 rank 阶段不看等级），连续打、每轮都提交。
+        // 战斗 SUCCESS：仅 kill 阶段把该等级写入本地水位（rush/steady 连续打不靠水位）；
+        // rank 阶段不靠水位，连续打、每轮都提交。
         if (out.result === "战斗提交成功（SUCCESS）") {
           if (phase === "kill" && Number.isFinite(bossNow) && bossNow > handledLevel) handledLevel = bossNow;
           out.handledLevel = handledLevel;
           lastAttemptLevel = `${raidNow}:${bossNow}`; consecutiveFails = 0;
-          log({ level: "info", msg: phase === "rank" ? "伤害占比阶段连续攻击成功，继续打（不看等级）" : "击杀奖励阶段战斗成功，继续蹲守下一级",
+          log({ level: "info", msg: "战斗成功，继续蹲守（rush/steady 连打；kill 盯下一级）",
                 phase, bossLevel: bossNow, handledLevel });
         } else if (out.result && (out.result.startsWith("交易未成功") || out.result.startsWith("首战未达S级"))) {
-          // 同一级连续失败计数，达到上限后抬水位跳过该级，避免无限重刷失败交易。
+          // 同一级连续失败计数，达到上限后抬水位跳过该级（仅 kill 阶段有意义）。
+          // rush/steady 阶段连续打本就不靠水位，跳过逻辑对它们无效且没必要。
           const key = `${raidNow}:${bossNow}`;
           if (key === lastAttemptLevel) consecutiveFails++; else { lastAttemptLevel = key; consecutiveFails = 1; }
-          if (consecutiveFails >= MAX_LEVEL_RETRY && Number.isFinite(bossNow) && bossNow > handledLevel) {
+          if (phase === "kill" && consecutiveFails >= MAX_LEVEL_RETRY && Number.isFinite(bossNow) && bossNow > handledLevel) {
             handledLevel = bossNow; out.handledLevel = handledLevel;
             log({ level: "warn", msg: "同一 boss 等级连续失败达上限，抬水位跳过等下次升级", bossLevel: bossNow, fails: consecutiveFails });
           }
         }
-        // 未定论 / 未成功 / 未升级 / 装备读取不全 / 票价护栏未通过：都继续蹲，下一轮重判。
+        // 未定论 / 未成功 / 未升级 / 票价护栏未通过：都继续蹲，下一轮重判。
       } catch (e) { log({ level: "warn", msg: "本轮检查异常，稍后重试", detail: e.message }); }
-      await sleepMs(GAP_MS);
+      // 动态节奏：rush 每8秒、steady 每16秒、kill/rank 用 GAP_MS（默认15秒）。
+      const curPhase = out.decision?.phase || out.phase;
+      const gap = curPhase === "rush" ? RUSH_GAP_MS : curPhase === "steady" ? STEADY_GAP_MS : GAP_MS;
+      await sleepMs(gap);
     }
     // 预算耗尽 → 正常交棒（扫货链不间断）；只有上面硬停止分支已设 out.handoff 时才保留 none。
     if (!out.handoff) out.handoff = "budget_exhausted";
@@ -928,14 +1059,14 @@ function selfTest() {
   ok("锁定赛季-不符跳过", decide({ ...base, raidId: 36, season: 37, row, raider: raider(), boss: boss() }).code === "season_mismatch");
   ok("锁定赛季-相符放行", decide({ ...base, raidId: 37, season: 37, row, raider: raider(), boss: boss({ level: 6 }) }).ok === true);
   ok("状态未初始化跳过", decide({ ...base, raidId: 37, row, raider: null, boss: boss() }).code === "uninit");
-  const dNoUp = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 5 }), boss: boss({ level: 5 }) });
-  ok("boss未升级不打", dNoUp.ok === false && dNoUp.code === "no_level_up");
-  const dLower = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 9 }), boss: boss({ level: 8 }) });
-  ok("boss等级反低不打", dLower.ok === false && dLower.code === "no_level_up");
-  const dFree = decide({ ...base, raidId: 37, row, raider: raider({ remainChallengeCount: 2 }), boss: boss({ level: 6 }) });
-  ok("免费票命中且payNcg=false", dFree.ok === true && dFree.payNcg === false && dFree.ticketMode === "free");
-  const dNcg = decide({ ...base, raidId: 37, row, raider: raider({ remainChallengeCount: 0, purchaseCount: 3 }), boss: boss({ level: 6 }) });
-  ok("免票用尽买票payNcg=true", dNcg.ok === true && dNcg.payNcg === true && dNcg.ticketMode === "ncg");
+  // kill 阶段（boss≥50）才要求升级；rush/steady 阶段连续打不看升级。
+  const dNoUp = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 60 }), boss: boss({ level: 60 }) });
+  ok("kill阶段boss未升级不打", dNoUp.ok === false && dNoUp.code === "no_level_up");
+  const dLower = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 69 }), boss: boss({ level: 68 }) });
+  ok("kill阶段boss等级反低不打", dLower.ok === false && dLower.code === "no_level_up");
+  // 默认 NCG_ONLY=true：即使有免费票也直接买票（漏洞模式 p=true），免费票留给用户自己打。
+  const dNcgDefault = decide({ ...base, raidId: 37, row, raider: raider({ remainChallengeCount: 2 }), boss: boss({ level: 6 }) });
+  ok("默认一律NCG买票(payNcg=true)", dNcgDefault.ok === true && dNcgDefault.payNcg === true && dNcgDefault.ticketMode === "ncg");
   const dCap = decide({ ...base, raidId: 37, row, raider: raider({ remainChallengeCount: 0, purchaseCount: 40 }), boss: boss({ level: 6 }) });
   ok("买满40不再停止(漏洞不扣NCG)", dCap.ok === true && dCap.payNcg === true && dCap.code === "hit");
   const dUnsafe = decide({ ...base, raidId: 37, row: { ...row, additionalPrice: 1 }, raider: raider({ remainChallengeCount: 0 }), boss: boss({ level: 6 }) });
@@ -945,35 +1076,39 @@ function selfTest() {
   const dMulti = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 3 }), boss: boss({ level: 7 }) });
   ok("boss多级也命中", dMulti.ok === true && dMulti.bossLv === 7 && dMulti.latestLv === 3);
 
-  // ── 两阶段（RANK_PHASE_LEVEL=300）──
-  ok("分界常量=300", RANK_PHASE_LEVEL === 300);
-  // kill 阶段：boss<300 必须升级才打，未升级 waiting。
+  // ── 三档节奏（用户 2026-12-20）──
+  ok("分界常量 rush=30", RUSH_LEVEL === 30);
+  ok("分界常量 steady=50", STEADY_LEVEL === 50);
+  ok("停手线=300", RANK_PHASE_LEVEL === 300);
+  // rush 阶段（boss<30）：即使没升级也连续打。
+  const dRush = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 5 }), boss: boss({ level: 5 }) });
+  ok("rush阶段-未升级也连续打", dRush.ok === true && dRush.phase === "rush" && dRush.code === "hit");
+  const dRushHigh = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 9 }), boss: boss({ level: 8 }) });
+  ok("rush阶段-等级反超也打", dRushHigh.ok === true && dRushHigh.phase === "rush");
+  // steady 阶段（30≤boss<50）：即使没升级也打。
+  const dSteady = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 40 }), boss: boss({ level: 40 }) });
+  ok("steady阶段-未升级也打", dSteady.ok === true && dSteady.phase === "steady" && dSteady.code === "hit");
+  // kill 阶段（50≤boss<300）：必须升级才打。
   const dKill = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 299 }), boss: boss({ level: 299 }) });
   ok("kill阶段-未升级不打", dKill.ok === false && dKill.code === "no_level_up" && dKill.phase === "kill");
   const dKillUp = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 298 }), boss: boss({ level: 299 }) });
   ok("kill阶段-升级命中", dKillUp.ok === true && dKillUp.phase === "kill" && dKillUp.bossLv === 299);
-  // rank 阶段：boss>=300 不看等级——即使 latestBossLevel==boss.level（未升级）也连续打。
-  const dRankSame = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 300 }), boss: boss({ level: 300 }) });
-  ok("rank阶段-未升级也连续打", dRankSame.ok === true && dRankSame.phase === "rank" && dRankSame.code === "hit");
-  const dRankHigh = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 305 }), boss: boss({ level: 300 }) });
-  ok("rank阶段-等级反超也打", dRankHigh.ok === true && dRankHigh.phase === "rank");
-  // rank 阶段本地水位不参与：handledLevel 高于 boss 仍连续打。
-  const dRankHandled = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 300 }), boss: boss({ level: 300 }), handledLevel: 300 });
-  ok("rank阶段-水位不拦连续打", dRankHandled.ok === true && dRankHandled.phase === "rank");
-  // rank 阶段买满 40 也照打（买满停止已删）。
-  const dRankCap = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 300, remainChallengeCount: 0, purchaseCount: 40 }), boss: boss({ level: 300 }) });
-  ok("rank阶段-买满40照打", dRankCap.ok === true && dRankCap.phase === "rank");
-  // rank 阶段票价护栏仍是安全网。
-  const dRankUnsafe = decide({ ...base, raidId: 37, row: { ...row, additionalPrice: 1 }, raider: raider({ latestBossLevel: 300, remainChallengeCount: 0 }), boss: boss({ level: 300 }) });
-  ok("rank阶段-票价异常不买票", dRankUnsafe.ok === false && dRankUnsafe.code === "ticket_unsafe");
+  // 300 级停手（默认不 force-rank）→ skip:rank_cap。
+  const dCap300 = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 300 }), boss: boss({ level: 300 }) });
+  ok("300级停手不接力", dCap300.ok === false && dCap300.code === "rank_cap" && dCap300.phase === "cap");
+  const dCapOver = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 305 }), boss: boss({ level: 310 }) });
+  ok("超过300也停手", dCapOver.ok === false && dCapOver.code === "rank_cap");
 
-  // ── 扫货链（2026-11-22）：本地水位防重复打同一级 ──
-  const dHandled = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 5 }), boss: boss({ level: 6 }), handledLevel: 6 });
-  ok("本地水位>=boss不重复打", dHandled.ok === false && dHandled.code === "no_level_up" && dHandled.latestLv === 6);
-  const dHandledLower = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 5 }), boss: boss({ level: 8 }), handledLevel: 6 });
-  ok("本地水位低于boss仍打", dHandledLower.ok === true && dHandledLower.bossLv === 8);
-  const dChainStale = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 5 }), boss: boss({ level: 6 }), handledLevel: 5 });
-  ok("链上滞后但水位未覆盖则打", dChainStale.ok === true && dChainStale.bossLv === 6);
+  // ── 本地水位防重复打同一级（仅 kill 阶段）──
+  const dHandled = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 60 }), boss: boss({ level: 61 }), handledLevel: 61 });
+  ok("kill本地水位>=boss不重复打", dHandled.ok === false && dHandled.code === "no_level_up" && dHandled.latestLv === 61);
+  const dHandledLower = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 60 }), boss: boss({ level: 68 }), handledLevel: 61 });
+  ok("kill本地水位低于boss仍打", dHandledLower.ok === true && dHandledLower.bossLv === 68);
+  const dChainStale = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 60 }), boss: boss({ level: 61 }), handledLevel: 60 });
+  ok("kill链上滞后但水位未覆盖则打", dChainStale.ok === true && dChainStale.bossLv === 61);
+  // 水位不影响 rush 连续打。
+  const dRushHandled = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 5 }), boss: boss({ level: 6 }), handledLevel: 6 });
+  ok("rush水位不拦连续打", dRushHandled.ok === true && dRushHandled.phase === "rush");
 
   // ── 扫货链：结果归类，只有硬停止才停 job，其余继续蹲 ──
   ok("watch-战斗成功继续", watchStopCode("战斗提交成功（SUCCESS）") === null);
@@ -986,7 +1121,8 @@ function selfTest() {
   ok("watch-赛季末硬停", watchStopCode("skip:season_end") === "season_stop");
   ok("watch-赛季空档硬停", watchStopCode("skip:gap") === "season_stop");
   ok("watch-死锁硬停", watchStopCode("skip:reward_deadlock（...）") === "season_stop");
-  ok("watch-首战未通关硬停", watchStopCode("首战未达S级通关或无法确认，停手不继续（x）") === "first_battle_not_clear");
+  ok("watch-300级停手硬停", watchStopCode("skip:rank_cap（...）") === "season_stop");
+  ok("watch-首战未达S级改软校验继续", watchStopCode("首战未达S级（x）——自愈换剑重试，不停止") === null);
   ok("watch-dryrun停", watchStopCode("dry-run（未提交）") === "dry_run");
 
   ok("UUID→.NET Guid 小端", uuidToDotnet("4ec5af84-446d-40d8-948a-fc3089a24799").toString("hex") === "84afc54e6d44d840948afc3089a24799");
@@ -1024,14 +1160,15 @@ function selfTest() {
   ok("首战判定 300=否", isFirstBattleOfSeason(300) === false);
   ok("首战判定 字符串0=是", isFirstBattleOfSeason("0") === true);
 
-  // S级通关判定（精确比较，绝不用溢出当通关）
-  ok("S级门槛=全5波HP和", S_CLEAR_SCORE === 18771857028);
-  ok("门槛=逐波HP累加", [21857028,250000000,1500000000,5000000000,12000000000].reduce((a,b)=>a+b,0) === S_CLEAR_SCORE);
+  // S级通关判定（用户 2026-12-20：两个已知S分数出现任一即达标，取较低者139.7亿为门槛）
+  ok("S级门槛=本赛季新值139.7亿", S_CLEAR_SCORE === 13971857028);
+  ok("上赛季S值187亿保留参照", S_CLEAR_SCORE_PREV === 18771857028);
+  ok("上赛季187亿也判通关", judgeFirstBattleClear({ ok:true, value:S_CLEAR_SCORE_PREV, source:"mimir:Long" }).clear === true);
   ok("通关-得分恰好达标", judgeFirstBattleClear({ ok:true, value:S_CLEAR_SCORE, source:"mimir:Long" }).clear === true);
   ok("通关-得分超过", judgeFirstBattleClear({ ok:true, value:S_CLEAR_SCORE+1, source:"mimir:Long" }).clear === true);
   ok("未通关-得分不足", judgeFirstBattleClear({ ok:true, value:1000000, source:"heimdall:Int" }).clear === false);
   ok("未通关-得分0", judgeFirstBattleClear({ ok:true, value:0, source:"heimdall:Int" }).clear === false);
-  // 关键回归：wave4 累计 67.7亿 < S门槛 —— 即便它已让32位Int溢出，也绝不判通关
+  // 关键回归：wave4 累计 67.7亿 < 139.7亿门槛 —— 即便它已让32位Int溢出，也绝不判通关
   ok("wave4累计67.7亿未通关", judgeFirstBattleClear({ ok:true, value:6771857028, source:"mimir:Long" }).clear === false);
   ok("wave3累计17.7亿未通关", judgeFirstBattleClear({ ok:true, value:1771857028, source:"heimdall:Int" }).clear === false);
   ok("S门槛-1未通关", judgeFirstBattleClear({ ok:true, value:S_CLEAR_SCORE-1, source:"mimir:Long" }).clear === false);
@@ -1039,6 +1176,20 @@ function selfTest() {
   ok("溢出读取失败=未通关", judgeFirstBattleClear({ ok:false, reason:"Int溢出", overflow:true }).clear === false);
   ok("值缺失=未通关", judgeFirstBattleClear({ ok:true, value:null }).clear === false);
   ok("读取失败=未通关", judgeFirstBattleClear({ ok:false, reason:"err" }).clear === false);
+
+  // 换剑降级 & 自愈诊断（用户 2026-12-20）
+  ok("爆伤武器GUID常量", SWORD_CRIT_GUID === "cf5f2258713bc94e943078cfa84e8cbc");
+  ok("9级剑GUID常量", SWORD9_GUID === "fe3c53e29509664cabe6964fab317a07");
+  const lo = { equipmentIds: [Buffer.from(SWORD_CRIT_GUID,"hex"), Buffer.alloc(16,1)], costumeIds:[], runeSlotInfos:[] };
+  const swapped = swapToSword9(lo);
+  ok("换剑-命中并替换", swapped.swordSwapped === true && swapped.equipmentIds[0].toString("hex") === SWORD9_GUID);
+  ok("换剑-其余装备不变", swapped.equipmentIds[1].toString("hex") === Buffer.alloc(16,1).toString("hex"));
+  const noSword = swapToSword9({ ...lo, equipmentIds:[Buffer.alloc(16,2)] });
+  ok("换剑-无爆伤武器不误替", noSword.swordSwapped === false && noSword.equipmentIds[0].toString("hex") === Buffer.alloc(16,2).toString("hex"));
+  ok("诊断-装备失效自愈", diagnoseFailure(["InvalidEquipment"]).action === "refresh_loadout");
+  ok("诊断-符文失效自愈", diagnoseFailure(["InvalidRune"]).action === "refresh_loadout");
+  ok("诊断-死锁停手", diagnoseFailure(["InvalidClaimException"]).action === "deadlock");
+  ok("诊断-其它继续", diagnoseFailure(["SomeError"]).action === "generic");
 
   // 2026-11-22 事故后铁律：脚本内不得再有任何 claim action 构造函数/开关。
   // 若未来有人重新引入自动领取，这两条静态断言会立刻失败，防止死锁重演。

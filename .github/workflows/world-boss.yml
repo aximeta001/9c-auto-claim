@@ -1,39 +1,41 @@
 name: 9C World Boss 自动战斗 (Heimdall)
 
 # ═══════════════════════════════════════════════════════════════════════════
-# World Boss（WB）自动战斗，提交 raid7 action。策略经用户 2026-11-20/21 确认，
-# 全部来自 Lib9c 源码 + 主网链上表核实：
+# World Boss（WB）自动战斗，提交 raid7 action。策略经用户 2026-11-20/21 定、
+# 2026-12-20 大改，全部来自 Lib9c 源码 + 主网链上表核实：
 #
-#   · 按 boss 等级判定：仅当全球 boss 当前等级 > 你记录的 latestBossLevel 才打。
-#     源码 raid7 击杀奖励唯一触发条件 `if (raiderState.LatestBossLevel < bossState.Level)`，
-#     未升级绝不打（不浪费票）；多升几级源码一次补发。
-#   · 门票：免费票优先（remain>=1 → PayNcg=false），用尽后 NCG 买满 40（PayNcg=true，
-#     买票不扣免费票）。买票前运行时护栏校验 ticket_price=1/additional=0/max=40，
-#     读不到或不符 → 不买（尊重「不是 1NCG 递增就暂不操作」）。
+#   · 三档战斗节奏（用户 2026-12-20 定，替代旧两阶段）：
+#       [rush]   boss<30     早期跳级快，每8秒连续打、不看升级，确保不漏任何一级奖励；
+#       [steady] 30~50       每16秒打、不看升级，降频避免"连续打频率过高数据异常"；
+#       [kill]   boss≥50     击杀奖励阶段：源码触发条件 LatestBossLevel<boss.level，盯升级才打；
+#       [cap]    boss≥300    【用户要求停手】，本季不再打 rank 阶段（后期自行规划次数）；
+#                            如需临时启动 300+ 战斗，勾 force_rank 进入 rank 连续打。
+#   · 门票（用户 2026-12-20 改）：一律 NCG 买票（p=true，漏洞模式不扣票/NCG），脚本不碰免费票
+#     （免费票留用户自己打）。买票前护栏校验 ticket_price=1/additional=0/max=40，读不到/不符→不买。
 #   · 首次入场水晶：action 服务端自动扣（entranceFee×level²），脚本不额外构造。
 #   · 只打不领（2026-11-22 事故后铁律，脚本内已无任何 claim 代码）：击杀奖励由 raid7
 #     战斗结算内部自动领取。切勿单独 claim——会领光"引子"导致 rewardRecord 全已领，
 #     下次 raid7 结算 IsClaimable=false 抛 InvalidClaimException → 整笔战斗永久 FAILURE。
 #     本赛季37已因此死锁，务必杜绝重演。
+#   · 装备（用户 2026-12-20 改）：默认现场读当前穿戴（与冒险/竞技场一致，含已卖时装变化），
+#     读取失败/不全回退上期基线基线（自愈，不卡住）；符文沿用上赛季 SUCCESS 模板槽位。
+#   · S级软校验+自愈（用户 2026-12-20）：首战不达 S 级→自动换 9 级剑重试→仍不达标也继续打不停止。
+#     S 门槛 139.7亿(本赛季新值)/187亿(上赛季值)出现任一即达标。
+#   · 撞车让车：claim.mjs 在 WB 早期(boss<50)会暂停领日常/巡逻≤2分钟，避免同 signer 撞 nonce。
 #   · 赛季跟随：默认自动跟随链上当前 raidId，跨赛季无需改代码；season 输入留空/auto 即跟随。
-#   · 启动门控：tip < arm_block 秒退；跟随模式下留空或填 0 关闭门控（或填一个已过的历史块）。
+#   · 启动门控：tip < arm_block 秒退；跟随模式下留空或填 0 关闭门控。
 #
 # 稳定运行架构（复用领奖/无限塔链，已验证）：
 #   前置闸门：每次调度先 curl 查 tip，未到 arm_block 就整个 job 秒退（不 checkout/不装依赖/
 #             不解私钥，成本近零）。进入窗口才拉起 watch。
-#   主力（两阶段 + 扫货链，2026-11-22 定）：job 内 world-boss.mjs --watch 常驻，进程内每 15s
-#     轮询，打完 SUCCESS 不退出、全程不断链（旧版"打一笔就停、等5分钟重燃"会漏级，已废弃）。
-#     漏洞模式 p=true 不扣票/NCG，多打无所谓。分界 RANK_PHASE_LEVEL=300：
-#       [kill] boss<300  击杀奖励阶段：盯 boss 升级才打，一升级立刻打、继续蹲下一级，保证每级奖励不漏；
-#                        本地水位防链上状态滞后重复打同一级，同一级连续失败 N 次抬水位跳过防空转。
-#       [rank] boss>=300 伤害占比阶段：不判断等级、每轮连续打，打得越多占比越高、分更多奖励；
-#                        水位不参与此阶段。
+#   主力（三档节奏 + 扫货链）：job 内 world-boss.mjs --watch 常驻，进程内按档动态轮询
+#     （rush 8s / steady 16s / kill 15s），打完 SUCCESS 不退出、全程不断链。
+#     漏洞模式 p=true 不扣票/NCG，多打无所谓。本地水位只在 kill 阶段防链上滞后重复打同一级。
 #   接力：job 守满预算（默认 5.5h < 6h 上限）打印 {"handoff":"budget_exhausted"}，
 #         末尾 step 用 workflow_dispatch REST API 即时刻下一个 job，concurrency 组串行无缝。
 #         新 job 水位从 0 起、靠链上 latestBossLevel 接续，赛季切换自动归零，不会卡级。
-#   停止（仅硬停止才不接力）：赛季末 / 赛季空档 / 死锁 / 装备首战未通关。
-#         "买满40"已删除——漏洞模式不扣 NCG，且 rank 阶段需持续打；票价护栏保留作安全网。
-#         战斗成功 / 未定论 / 单笔失败 / 未升级 一律继续蹲，不再因"打了一笔"就停 job。
+#   停止（仅硬停止才不接力）：赛季末 / 赛季空档 / 死锁 / 300级停手。
+#         战斗成功 / 未定论 / 单笔失败 / 未升级 / 首战未达S级 一律继续蹲。
 #   保险：schedule 每 5 分钟只作「接力链意外断裂时重新点火」，默认走漏洞模式。
 #
 # 交易终态只认 SUCCESS / FAILURE / INVALID 且须带 blockIndex（跨节点复核，杜绝伪 INVALID）。
@@ -62,8 +64,12 @@ on:
         description: '仅调试：本次蹲守预算秒数，留空=默认 5.5h；填 60 可一分钟验证交棒'
         type: string
         default: ''
-      ncg_only:
-        description: '勾选后自动化的买票攻击只用 NCG、跳过免费票（免费票由你自己在游戏里打）。默认关闭=免费票优先'
+      use_free_ticket:
+        description: '默认不勾选=一律 NCG 买票（漏洞模式 p=true 不扣票/NCG，免费票留给你自己打）。仅应急才勾选回退免费票优先'
+        type: boolean
+        default: false
+      force_rank:
+        description: '默认不勾选=boss≥300 停手（用户要求）。勾选后临时启动 300+ 伤害占比连续打（后期自行规划次数时用）'
         type: boolean
         default: false
 
@@ -157,13 +163,16 @@ jobs:
           SEASON: ${{ inputs.season }}
           ARM_BLOCK: ${{ inputs.arm_block }}
           WATCH_SEC: ${{ inputs.max_watch_seconds }}
-          NC_ONLY: ${{ inputs.ncg_only }}
+          USE_FREE: ${{ inputs.use_free_ticket }}
+          FORCE_RANK: ${{ inputs.force_rank }}
         run: |
           set -o pipefail
           EXTRA="--watch --gap-ms 15000"
-          # 漏洞模式：dispatch 遵循勾选；schedule 断链重燃默认走漏洞模式（NCG买票 p=true），
-          # 否则重燃的 job 退回免费票优先会破坏 p=true 免扣费的既定打法，浪费免费票。
-          if [ "$NC_ONLY" = "true" ] || [ "$EVENT" = "schedule" ]; then EXTRA="$EXTRA --ncg-only"; fi
+          # 门票（用户 2026-12-20）：脚本默认一律 NCG 买票（漏洞模式 p=true）。
+          # 仅显式勾选 use_free_ticket 才回退 --use-free-ticket（免费票优先），schedule 重燃永远走漏洞模式。
+          if [ "$USE_FREE" = "true" ] && [ "$EVENT" != "schedule" ]; then EXTRA="$EXTRA --use-free-ticket"; fi
+          # 300级停手：脚本默认 boss≥300 停手；仅显式勾选 force_rank 才 --force-rank 启动 rank 连续打。
+          if [ "$FORCE_RANK" = "true" ]; then EXTRA="$EXTRA --force-rank"; fi
           if [ "$EVENT" = "workflow_dispatch" ] && [ "$DRY" = "true" ]; then
             EXTRA="$EXTRA --dry-run"
           else
@@ -195,7 +204,8 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           SEASON: ${{ inputs.season }}
           ARM_BLOCK: ${{ inputs.arm_block }}
-          NC_ONLY: ${{ inputs.ncg_only }}
+          USE_FREE: ${{ inputs.use_free_ticket }}
+          FORCE_RANK: ${{ inputs.force_rank }}
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DRY_RUN" = "true" ]; then
             echo "手动演练模式：不接力"; exit 0
@@ -208,15 +218,16 @@ jobs:
           # 赛季继承：跟随模式传 auto（新 job 自动跟随链上 raidId，跨赛季无缝）；显式数字原样继承。
           SEASON_IN="${SEASON:-auto}"; case "$SEASON_IN" in ''|*[!0-9]*) SEASON_IN="auto";; esac
           AB_IN="${ARM_BLOCK:-0}"; case "$AB_IN" in ''|*[!0-9]*) AB_IN="0";; esac
-          # 继承漏洞模式：接力的新 run 必须带上 ncg_only，否则会退回免费票优先、破坏 p=true 漏洞攻击
-          NC_ONLY_IN="${NC_ONLY:-false}"
+          # 继承门票模式与 force_rank：默认 NCG 买票（漏洞），仅显式 use_free_ticket 才回退免费票。
+          USE_FREE_IN="${USE_FREE:-false}"
+          FORCE_RANK_IN="${FORCE_RANK:-false}"
           CODE=""
           for i in 1 2 3; do
             CODE=$(curl -sS -m 30 -o "$RUNNER_TEMP/relay_resp.txt" -w "%{http_code}" -X POST \
               -H "Authorization: Bearer $DISPATCH_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
-              -d "{\"ref\":\"$RELAY_REF\",\"inputs\":{\"dry_run\":\"false\",\"season\":\"$SEASON_IN\",\"arm_block\":\"$AB_IN\",\"ncg_only\":\"$NC_ONLY_IN\"}}" \
+              -d "{\"ref\":\"$RELAY_REF\",\"inputs\":{\"dry_run\":\"false\",\"season\":\"$SEASON_IN\",\"arm_block\":\"$AB_IN\",\"use_free_ticket\":\"$USE_FREE_IN\",\"force_rank\":\"$FORCE_RANK_IN\"}}" \
               "https://api.github.com/repos/$RELAY_REPO/actions/workflows/world-boss.yml/dispatches") || CODE="000"
             if [ "$CODE" = "204" ] || [ "$CODE" = "200" ]; then break; fi
             echo "接力第 $i 次返回 HTTP=$CODE，5s 后重试"; sleep 5
