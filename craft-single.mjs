@@ -247,14 +247,26 @@ async function main() {
   const avatarBytes = Buffer.from(CFG.avatarAddress.slice(2), "hex");
 
   // 步骤1：若目标槽被锁，先 rapid 释放（单笔，确认 SUCCESS）
+  // rapid 要求 workCompleteBlockIndex <= 当前块；若 blocksToFree>0 说明制造结果
+  // 还没到完成块，此时提交 rapid 会 RequiredBlockIndexException。先等到完成块再释放。
   let st = await readSlot(SLOT);
   if (st && !st.free && st.hasResult) {
+    if (st.blocksToFree > 0) {
+      const waitSec = Math.min(600, st.blocksToFree * 9 + 10);
+      log({ level: "info", msg: "目标槽制造未到完成块，等待后释放", slot: SLOT,
+            blocksToFree: st.blocksToFree, waitSec });
+      await new Promise((r) => setTimeout(r, waitSec * 1000));
+    }
     let nonce = await getNonce(signer.toString());
     const rapidTx = await submitTx({ account, pub, signer, nonce, action: rapidAction(avatarBytes, SLOT) });
-    log({ level: "info", msg: "释放目标槽 rapid 已提交", slot: SLOT, blocksToFree: st.blocksToFree, txId: rapidTx });
+    log({ level: "info", msg: "释放目标槽 rapid 已提交", slot: SLOT, txId: rapidTx });
     const r = await confirmTx(rapidTx);
     log({ level: "info", msg: "释放结果", result: r });
-    if (r.txStatus !== "SUCCESS") throw new Error("释放槽位 rapid 失败: " + JSON.stringify(r));
+    if (r.txStatus !== "SUCCESS") {
+      // 释放失败不再 FATAL：打交棒标记让下一个 job 重规划重试（槽位届时已自然解锁）
+      log({ level: "handoff", msg: "释放槽位未成功，交棒重试", result: r });
+      return;
+    }
     st = await readSlot(SLOT);
     log({ level: "info", msg: "槽位释放后状态", slotState: st });
   }
