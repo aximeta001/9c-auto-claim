@@ -97,19 +97,16 @@ async function yieldState() {
   const tip = BigInt(d.nodeStatus.tip.index);
   const dailyRecv = av?.dailyRewardReceivedIndex == null ? null : BigInt(av.dailyRewardReceivedIndex);
   const dailyUnlock = dailyRecv == null ? null : dailyRecv + DAILY_INTERVAL;
-  // 巡逻解锁块读不到链上权威值，退而求其次：用 mimir 最近一次成功领取 + 间隔。
+  // 巡逻上次领取块：直接读链上 PatrolReward 账户(0x26) 里 avatar 对应的 Integer，
+  // 权威且不受交易记录被制造刷屏影响（原先查 mimir 最近 200 笔会查不到）。
   let patrolUnlock = null;
   try {
-    const m = await fetch("https://mimir.nine-chronicles.dev/heimdall/graphql/", {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ query: "query($a:Address!){ transactions(filter:{avatarAddress:$a},take:200){ items{ blockIndex object{ txStatus actions{ typeId } } } } }",
-        variables: { a: CFG.avatarAddress } }), signal: AbortSignal.timeout(20000),
-    });
-    const jd = await m.json();
-    const items = jd?.data?.transactions?.items || [];
-    const last = items.find((it) => it.object?.txStatus === "SUCCESS" &&
-      (it.object?.actions || []).some((a) => a.typeId === "claim_patrol_reward"));
-    if (last) patrolUnlock = BigInt(last.blockIndex) + PATROL_INTERVAL;
+    const pd = await gql("query($a:Address!,$c:Address!){ state(address:$a,accountAddress:$c) }",
+      { a: CFG.avatarAddress, c: "0x0000000000000000000000000000000000000026" });
+    if (pd?.state) {
+      const v = decode(Buffer.from(pd.state, "hex"));
+      if (typeof v === "bigint") patrolUnlock = v + PATROL_INTERVAL;
+    }
   } catch (_) {}
   // 窗口判定：解锁点已过但索引未刷新（已解锁待领取）也算窗口内，同样要让车。
   // 只排除「过期太久」的解锁点（>300块≈40分钟，说明该奖励本周期已领过/不适用）。
