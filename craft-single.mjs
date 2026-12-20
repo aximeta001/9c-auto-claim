@@ -58,6 +58,13 @@ const GAP_MS = Math.max(0, numArg("--gap-ms", 300));
 const BUDGET_SEC = Math.max(0, Math.trunc(numArg("--budget-sec", 0)));
 const QUEUE_PATH = args.includes("--queue") ? args[args.indexOf("--queue") + 1] : "/tmp/replan_queue2.json";
 const PROGRESS = process.env.PROGRESS_PATH || "/tmp/craft_single_progress.json";
+// 让车：日常/巡逻奖励领取窗口与制造共用同一 signer（nonce 冲突会两败俱伤）。
+// 距解锁块 <= YIELD_BLOCKS 时暂停制造让日常先领；单次让车最多 YIELD_MAX_SEC 秒。
+const YIELD_ENABLED = !args.includes("--no-yield");
+const YIELD_BLOCKS = Math.max(0, Math.trunc(numArg("--yield-blocks", 60)));      // 60块≈8分钟
+const YIELD_MAX_SEC = Math.max(0, Math.trunc(numArg("--yield-max-sec", 1500)));  // 单次最多等25分钟
+const DAILY_INTERVAL = 2550n;   // DailyReward.cs
+const PATROL_INTERVAL = 5400n;  // PatrolRewardSheet.csv
 
 function log(o) { console.log(JSON.stringify(o)); }
 async function gql(q, v) {
@@ -74,6 +81,65 @@ async function getTip() {
 }
 async function getNonce(signerStr) {
   return BigInt((await gql("query($a:Address!){ transaction { nextTxNonce(address:$a) } }", { a: signerStr })).transaction.nextTxNonce);
+}
+
+// ---- 让车：查 bnb 的日常/巡逻解锁块，进入窗口就暂停制造 ----
+async function yieldState() {
+  const d = await gql("query($a:Address!){ stateQuery { avatar(avatarAddress:$a){ dailyRewardReceivedIndex } } nodeStatus { tip { index } } }",
+    { a: CFG.avatarAddress });
+  const av = d?.stateQuery?.avatar;
+  const tip = BigInt(d.nodeStatus.tip.index);
+  const dailyRecv = av?.dailyRewardReceivedIndex == null ? null : BigInt(av.dailyRewardReceivedIndex);
+  const dailyUnlock = dailyRecv == null ? null : dailyRecv + DAILY_INTERVAL;
+  // 巡逻解锁块读不到链上权威值，退而求其次：用 mimir 最近一次成功领取 + 间隔。
+  let patrolUnlock = null;
+  try {
+    const m = await fetch("https://mimir.nine-chronicles.dev/heimdall/graphql/", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query: "query($a:Address!){ transactions(filter:{avatarAddress:$a},take:200){ items{ blockIndex object{ txStatus actions{ typeId } } } } }",
+        variables: { a: CFG.avatarAddress } }), signal: AbortSignal.timeout(20000),
+    });
+    const jd = await m.json();
+    const items = jd?.data?.transactions?.items || [];
+    const last = items.find((it) => it.object?.txStatus === "SUCCESS" &&
+      (it.object?.actions || []).some((a) => a.typeId === "claim_patrol_reward"));
+    if (last) patrolUnlock = BigInt(last.blockIndex) + PATROL_INTERVAL;
+  } catch (_) {}
+  // 窗口判定：解锁点已过但索引未刷新（已解锁待领取）也算窗口内，同样要让车。
+  // 只排除「过期太久」的解锁点（>300块≈40分钟，说明该奖励本周期已领过/不适用）。
+  const inWindow = (x) => x != null && x >= tip - 300n;
+  const candidates = [dailyUnlock, patrolUnlock].filter(inWindow);
+  // blocksLeft = 解锁点 - tip；已解锁未领时为负数（仍视为窗口内）。
+  candidates.sort((a, b) => (a < b ? -1 : 1));
+  const nearest = candidates[0] || null;
+  return { tip, dailyUnlock, patrolUnlock, nearest,
+           blocksLeft: nearest == null ? null : Number(nearest - tip) };
+}
+
+// 若临近日常/巡逻窗口则暂停制造，等领取完成（索引刷新、解锁块重置）后再继续。
+// 返回本轮暂停的秒数（0 = 未让车）。
+async function yieldForDaily() {
+  if (!YIELD_ENABLED) return 0;
+  let st;
+  try { st = await yieldState(); } catch (_) { return 0; }  // 查询失败不阻塞制造
+  if (st.blocksLeft == null || st.blocksLeft > YIELD_BLOCKS) return 0;
+  const t0 = Date.now();
+  log({ level: "yield", msg: "临近日常/巡逻窗口，暂停制造让车",
+        blocksLeft: st.blocksLeft, dailyUnlock: st.dailyUnlock && String(st.dailyUnlock),
+        patrolUnlock: st.patrolUnlock && String(st.patrolUnlock), tip: String(st.tip) });
+  while ((Date.now() - t0) / 1000 < YIELD_MAX_SEC) {
+    await new Promise((r) => setTimeout(r, 15000));
+    let cur;
+    try { cur = await yieldState(); } catch (_) { continue; }
+    // 领取完成后索引刷新，最近解锁块会跳到下一个周期（blocksLeft 重新变大）。
+    if (cur.blocksLeft == null || cur.blocksLeft > YIELD_BLOCKS) {
+      const sec = ((Date.now() - t0) / 1000).toFixed(0);
+      log({ level: "yield", msg: "日常窗口已过，恢复制造", waitedSec: sec, blocksLeft: cur.blocksLeft });
+      return Number(sec);
+    }
+  }
+  log({ level: "yield", msg: "让车超时，恢复制造（避免卡死）", waitedSec: YIELD_MAX_SEC });
+  return YIELD_MAX_SEC;
 }
 async function readSlot(slot) {
   const d = await gql("query($a:Address!,$c:Address!){ state(address:$a,accountAddress:$c) }",
@@ -209,7 +275,10 @@ async function main() {
             remaining: todo.length - done, budgetSec: BUDGET_SEC });
       return;
     }
+    // 让车：临近日常/巡逻领取窗口时暂停制造，避免与该 signer 的日常交易抢 nonce
+    await yieldForDaily();
     const end = Math.min(start + BATCH, todo.length);
+    // 让车后重新取 nonce（等待期间可能有别的交易提交）
     let nonce = await getNonce(signer.toString());
     const pending = [];
     log({ level: "info", msg: "批开始", from: start + SKIP, to: end - 1 + SKIP, batchNonce: String(nonce) });
