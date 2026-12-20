@@ -45,10 +45,10 @@ on:
         description: '制造笔间间隔毫秒（留空=200）'
         type: string
         default: ''
-      slot:
-        description: '制造槽位（默认3）'
+      slots:
+        description: '制造槽位列表，逗号分隔（默认3,4,5,6,7；只填一个则退化为单槽位）'
         type: string
-        default: '3'
+        default: '3,4,5,6,7'
 
 permissions:
   contents: read
@@ -160,16 +160,16 @@ jobs:
             echo "链上校准：还需制造 $QLEN 件。"
           fi
 
-      - name: 批量制造（单槽位 comb+rapid 捆绑）
+      - name: 批量制造（多槽位 comb + 批量 rapid 捆绑）
         if: steps.check.outputs.NEED_CRAFT == 'true'
         env:
           DRY: ${{ inputs.dry_run }}
           BUDGET: ${{ inputs.budget_sec }}
           GAP: ${{ inputs.gap_ms }}
-          SLOT_IN: ${{ inputs.slot }}
+          SLOTS_IN: ${{ inputs.slots }}
         run: |
           set -o pipefail
-          EXTRA="--slot ${SLOT_IN:-3} --queue data/craft_queue.json --batch 10"
+          EXTRA="--slots ${SLOTS_IN:-3,4,5,6,7} --queue data/craft_queue.json --batch 10"
           case "$GAP" in ''|*[!0-9]*) EXTRA="$EXTRA --gap-ms 200" ;; *) EXTRA="$EXTRA --gap-ms $GAP" ;; esac
           case "$BUDGET" in ''|*[!0-9]*) EXTRA="$EXTRA --budget-sec 17400" ;; *) EXTRA="$EXTRA --budget-sec $BUDGET" ;; esac
           if [ "$DRY" = "true" ]; then EXTRA="$EXTRA --dry-run"; else EXTRA="$EXTRA --execute"; fi
@@ -194,7 +194,7 @@ jobs:
           DO_SWEEP: ${{ inputs.do_sweep }}
           BUDGET: ${{ inputs.budget_sec }}
           GAP: ${{ inputs.gap_ms }}
-          SLOT_IN: ${{ inputs.slot }}
+          SLOTS_IN: ${{ inputs.slots }}
           NEED_CRAFT: ${{ steps.check.outputs.NEED_CRAFT }}
         run: |
           # 只要不是 dry-run 就接力（schedule 重燃的 job 也必须能续链，
@@ -215,7 +215,7 @@ jobs:
           d = {"dry_run": "false", "do_sweep": os.environ.get("DO_SWEEP", "true") == "true"}
           if os.environ.get("BUDGET"): d["budget_sec"] = os.environ["BUDGET"]
           if os.environ.get("GAP"): d["gap_ms"] = os.environ["GAP"]
-          if os.environ.get("SLOT_IN"): d["slot"] = os.environ["SLOT_IN"]
+          if os.environ.get("SLOTS_IN"): d["slots"] = os.environ["SLOTS_IN"]
           print(json.dumps(d))
           PY
           CODE=""

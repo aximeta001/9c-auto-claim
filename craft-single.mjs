@@ -49,6 +49,12 @@ const numArg = (flag, def) => {
   return i >= 0 && Number.isFinite(Number(args[i + 1])) ? Number(args[i + 1]) : def;
 };
 const SLOT = Math.max(0, Math.min(7, Math.trunc(numArg("--slot", 3))));
+// 多槽位模式：--slots 3,4,5,6,7（不传则退回单槽位 --slot）。
+// 槽位彼此独立，且 rapid_combination10 的 s 是 List<int>，一笔 rapid 可同时快速结束多个槽位。
+const SLOTS_ARG = args.includes("--slots") ? args[args.indexOf("--slots") + 1] : null;
+const SLOTS = SLOTS_ARG
+  ? [...new Set(SLOTS_ARG.split(",").map((x) => Math.trunc(Number(x))).filter((n) => Number.isFinite(n) && n >= 0 && n <= 7))]
+  : [];
 const LIMIT = Math.max(1, Math.trunc(numArg("--limit", 2000)));
 const SKIP = Math.max(0, Math.trunc(numArg("--skip", 0)));
 const BATCH = Math.max(1, Math.min(20, Math.trunc(numArg("--batch", 10))));
@@ -61,7 +67,7 @@ const PROGRESS = process.env.PROGRESS_PATH || "/tmp/craft_single_progress.json";
 // 让车：日常/巡逻奖励领取窗口与制造共用同一 signer（nonce 冲突会两败俱伤）。
 // 距解锁块 <= YIELD_BLOCKS 时暂停制造让日常先领；单次让车最多 YIELD_MAX_SEC 秒。
 const YIELD_ENABLED = !args.includes("--no-yield");
-const YIELD_BLOCKS = Math.max(0, Math.trunc(numArg("--yield-blocks", 60)));      // 60块≈8分钟
+const YIELD_BLOCKS = Math.max(0, Math.trunc(numArg("--yield-blocks", 15)));      // 15块≈2分钟
 const YIELD_MAX_SEC = Math.max(0, Math.trunc(numArg("--yield-max-sec", 1500)));  // 单次最多等25分钟
 const DAILY_INTERVAL = 2550n;   // DailyReward.cs
 const PATROL_INTERVAL = 5400n;  // PatrolRewardSheet.csv
@@ -141,20 +147,32 @@ async function yieldForDaily() {
   log({ level: "yield", msg: "让车超时，恢复制造（避免卡死）", waitedSec: YIELD_MAX_SEC });
   return YIELD_MAX_SEC;
 }
-async function readSlot(slot) {
-  const d = await gql("query($a:Address!,$c:Address!){ state(address:$a,accountAddress:$c) }",
-    { a: CFG.avatarAddress, c: CFG.slotAccount });
+async function readSlots() {
+  const [d, tip] = await Promise.all([
+    gql("query($a:Address!,$c:Address!){ state(address:$a,accountAddress:$c) }",
+      { a: CFG.avatarAddress, c: CFG.slotAccount }),
+    getTip(),
+  ]);
   const hex = d?.state;
-  if (!hex) return null;
+  if (!hex) return [];
   const v = decode(Buffer.from(hex, "hex"));
-  if (!Array.isArray(v) || !v[slot]) return null;
-  const s = v[slot];
-  if (typeof s?.entries !== "function") return null;
-  const o = {};
-  for (const [k, val] of s.entries()) o[String(k)] = val;
-  const tip = await getTip();
-  const start = Number(o.startBlockIndex || 0), unlock = Number(o.unlockBlockIndex || 0);
-  return { slot, start, unlock, free: unlock <= tip, blocksToFree: Math.max(0, unlock - tip), hasResult: o.result != null };
+  if (!Array.isArray(v)) return [];
+  const out = [];
+  for (let slot = 0; slot < v.length; slot++) {
+    const s = v[slot];
+    if (typeof s?.entries !== "function") continue;
+    const o = {};
+    for (const [k, val] of s.entries()) o[String(k)] = val;
+    const start = Number(o.startBlockIndex || 0), unlock = Number(o.unlockBlockIndex || 0);
+    const isUnlocked = o.isUnlocked === true || slot < 4; // 0-3 默认解锁
+    out.push({ slot, start, unlock, isUnlocked,
+      free: unlock <= tip, blocksToFree: Math.max(0, unlock - tip), hasResult: o.result != null });
+  }
+  return out;
+}
+async function readSlot(slot) {
+  const arr = await readSlots();
+  return arr.find((x) => x.slot === slot) || null;
 }
 async function readFoods() {
   // inventory account 0x1c -> { itemId: count }，只取 201xxx 食物
@@ -175,6 +193,31 @@ async function readFoods() {
   return foods;
 }
 
+// 启动时检查目标槽位：被占用（unlock > tip）的槽位尝试批量 rapid 释放。
+// 若残留的是上一轮取消留下的半截制造，rapid 可能失败（已自然完成/待确认），重读重试。
+async function prepareSlots(want, ctx) {
+  const { account, pub, signer, avatarBytes } = ctx;
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const all = await readSlots();
+    const info = want.map((i) => all.find((x) => x.slot === i)).filter(Boolean);
+    const unlocked = info.filter((x) => x.isUnlocked);
+    const busy = unlocked.filter((x) => !x.free);
+    if (busy.length === 0) return unlocked.map((x) => x.slot);
+    const releasable = busy.filter((x) => x.hasResult);
+    if (releasable.length) {
+      const nonce = await getNonce(signer.toString());
+      const tx = await submitTx({ account, pub, signer, nonce,
+        action: rapidAction(avatarBytes, releasable.map((x) => x.slot)) });
+      const r = await confirmTx(tx);
+      log({ level: "info", msg: "启动释放占用槽位", slots: releasable.map((x) => x.slot), result: r });
+      if (r.txStatus === "SUCCESS") continue;
+    }
+    await new Promise((r) => setTimeout(r, 8000));
+  }
+  const all = await readSlots();
+  return want.filter((i) => { const x = all.find((y) => y.slot === i); return x && x.isUnlocked && x.free; });
+}
+
 function combAction(avatarBytes, recipeId, slot) {
   return new BencodexDictionary([
     ["type_id", "combination_consumable9"],
@@ -184,11 +227,14 @@ function combAction(avatarBytes, recipeId, slot) {
     ])],
   ]);
 }
-function rapidAction(avatarBytes, slot) {
+function rapidAction(avatarBytes, slots) {
+  const list = Array.isArray(slots) ? slots : [slots];
   return new BencodexDictionary([
     ["type_id", "rapid_combination10"],
     ["values", new BencodexDictionary([
-      ["a", avatarBytes], ["id", randomBytes(16)], ["s", [BigInt(slot)]],
+      ["a", avatarBytes], ["id", randomBytes(16)],
+      // Lib9c RapidCombination.slotIndexList 是 List<int>：可一笔 rapid 同时结束多个槽位
+      ["s", list.map((x) => BigInt(x))],
     ])],
   ]);
 }
@@ -226,17 +272,19 @@ function buildQueue() {
 async function main() {
   const queue = buildQueue();
   const todo = queue.slice(SKIP, SKIP + LIMIT);
-  const slotState = await readSlot(SLOT);
+  const wantedSlots = SLOTS.length ? SLOTS : [SLOT];
   const tip = await getTip();
-  log({ level: "info", msg: "单槽位捆绑启动", execute: EXECUTE, slot: SLOT,
+  const allSlotsNow = await readSlots();
+  const slotStates = wantedSlots.map((i) => allSlotsNow.find((x) => x.slot === i)).filter(Boolean);
+  log({ level: "info", msg: "捆绑制造启动", execute: EXECUTE, slots: wantedSlots,
         queueTotal: queue.length, skip: SKIP, todo: todo.length, batch: BATCH,
-        tip, slotState });
+        tip, slotStates });
 
   if (DRY) {
     const byRecipe = {};
     for (const x of todo) byRecipe[x.recipe] = (byRecipe[x.recipe] || 0) + 1;
     log({ level: "info", msg: "DRY-RUN（未提交）", recipes: byRecipe,
-          note: "执行时先 rapid 释放 slot，再按 batch 提交 comb+rapid 对" });
+          note: "执行时每轮：各槽位依次 comb，再 1 笔 rapid 批量结束该轮所有槽位" });
     return;
   }
 
@@ -246,30 +294,17 @@ async function main() {
   const signer = Address.deriveFrom(pub);
   const avatarBytes = Buffer.from(CFG.avatarAddress.slice(2), "hex");
 
-  // 步骤1：若目标槽被锁，先 rapid 释放（单笔，确认 SUCCESS）
-  // rapid 要求 workCompleteBlockIndex <= 当前块；若 blocksToFree>0 说明制造结果
-  // 还没到完成块，此时提交 rapid 会 RequiredBlockIndexException。先等到完成块再释放。
-  let st = await readSlot(SLOT);
-  if (st && !st.free && st.hasResult) {
-    if (st.blocksToFree > 0) {
-      const waitSec = Math.min(600, st.blocksToFree * 9 + 10);
-      log({ level: "info", msg: "目标槽制造未到完成块，等待后释放", slot: SLOT,
-            blocksToFree: st.blocksToFree, waitSec });
-      await new Promise((r) => setTimeout(r, waitSec * 1000));
-    }
-    let nonce = await getNonce(signer.toString());
-    const rapidTx = await submitTx({ account, pub, signer, nonce, action: rapidAction(avatarBytes, SLOT) });
-    log({ level: "info", msg: "释放目标槽 rapid 已提交", slot: SLOT, txId: rapidTx });
-    const r = await confirmTx(rapidTx);
-    log({ level: "info", msg: "释放结果", result: r });
-    if (r.txStatus !== "SUCCESS") {
-      // 释放失败不再 FATAL：打交棒标记让下一个 job 重规划重试（槽位届时已自然解锁）
-      log({ level: "handoff", msg: "释放槽位未成功，交棒重试", result: r });
-      return;
-    }
-    st = await readSlot(SLOT);
-    log({ level: "info", msg: "槽位释放后状态", slotState: st });
+  // 步骤1：准备槽位（被占用的先批量 rapid 释放；未解锁/不可用的自动剔除）
+  const ACTIVE = await prepareSlots(wantedSlots, { account, pub, signer, avatarBytes });
+  if (!ACTIVE.length) {
+    log({ level: "handoff", msg: "没有可用槽位，交棒重试" });
+    return;
   }
+  const K = ACTIVE.length;
+  // 每批覆盖约 BATCH 件：由 CYCLES 个「K 件一轮」组成，每轮 K 笔 comb + 1 笔批量 rapid
+  const CYCLES = Math.max(1, Math.floor(BATCH / K));
+  log({ level: "info", msg: "槽位就绪", active: ACTIVE, cyclesPerBatch: CYCLES,
+        txPerBatch: CYCLES * (K + 1) });
 
   // 断点续做：读进度文件
   let done = 0;
@@ -280,7 +315,7 @@ async function main() {
   let failed = null;
 
   outer:
-  for (let start = done; start < todo.length; start += BATCH) {
+  for (let start = done; start < todo.length; start += CYCLES * K) {
     // 预算检查：只在批次边界退出，保证 comb+rapid 配对完整、槽位不残留锁
     if (BUDGET_SEC > 0 && (Date.now() - t0) / 1000 >= BUDGET_SEC) {
       log({ level: "handoff", msg: "预算耗尽，正常交棒", done, total: todo.length,
@@ -289,19 +324,28 @@ async function main() {
     }
     // 让车：临近日常/巡逻领取窗口时暂停制造，避免与该 signer 的日常交易抢 nonce
     await yieldForDaily();
-    const end = Math.min(start + BATCH, todo.length);
+    const end = Math.min(start + CYCLES * K, todo.length);
     // 让车后重新取 nonce（等待期间可能有别的交易提交）
     let nonce = await getNonce(signer.toString());
     const pending = [];
-    log({ level: "info", msg: "批开始", from: start + SKIP, to: end - 1 + SKIP, batchNonce: String(nonce) });
-    for (let i = start; i < end; i++) {
-      const x = todo[i];
-      const combTx = await submitTx({ account, pub, signer, nonce, action: combAction(avatarBytes, x.recipe, SLOT) });
+    log({ level: "info", msg: "批开始", from: start + SKIP, to: end - 1 + SKIP,
+          batchNonce: String(nonce), slots: ACTIVE });
+    // 按轮提交：每轮先依次 comb 各槽位（链上每笔交易只能 1 个 action，comb 也只能单槽），
+    // 再用 1 笔 rapid 把这轮所有槽位一起快速结束（rapid_combination10 的 s 是槽位数组）。
+    for (let cs = start; cs < end; cs += K) {
+      const ce = Math.min(cs + K, end);
+      const slotsUsed = ACTIVE.slice(0, ce - cs);
+      for (let j = cs; j < ce; j++) {
+        const x = todo[j];
+        const slot = slotsUsed[j - cs];
+        const combTx = await submitTx({ account, pub, signer, nonce, action: combAction(avatarBytes, x.recipe, slot) });
+        nonce += 1n;
+        pending.push({ phase: "comb", i: j, slot, item: x.item, recipe: x.recipe, txId: combTx });
+        if (GAP_MS) await new Promise((r) => setTimeout(r, GAP_MS));
+      }
+      const rapidTx = await submitTx({ account, pub, signer, nonce, action: rapidAction(avatarBytes, slotsUsed) });
       nonce += 1n;
-      pending.push({ phase: "comb", i, item: x.item, recipe: x.recipe, txId: combTx });
-      const rapidTx = await submitTx({ account, pub, signer, nonce, action: rapidAction(avatarBytes, SLOT) });
-      nonce += 1n;
-      pending.push({ phase: "rapid", i, item: x.item, txId: rapidTx });
+      pending.push({ phase: "rapid", slots: slotsUsed, i: ce - 1, txId: rapidTx });
       if (GAP_MS) await new Promise((r) => setTimeout(r, GAP_MS));
     }
     // 逐笔终态确认（只认 SUCCESS）
@@ -328,7 +372,7 @@ async function main() {
           blocks: [...blocks].sort((a,b)=>a-b) });
     done = end;
     fs.writeFileSync(PROGRESS, JSON.stringify({ done, total: todo.length, skip: SKIP,
-      lastItem: todo[end - 1].item, lastRecipe: todo[end - 1].recipe, slot: SLOT }));
+      lastItem: todo[end - 1].item, lastRecipe: todo[end - 1].recipe, slots: ACTIVE }));
     const tipNow = await getTip();
     const sec = ((Date.now() - t0) / 1000).toFixed(0);
     log({ level: "progress", done, total: todo.length, queueIndexDone: end + SKIP,
