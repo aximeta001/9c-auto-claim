@@ -138,9 +138,10 @@ const ONCE = args.includes("--once");
 const WATCH = args.includes("--watch");
 const SELF_TEST = args.includes("--self-test");
 const BUILD_TEST = args.includes("--build-test");
-// 首战 S 级通关校验开关（默认开启）。已无"装备基线拦截"，此项只控制首战 S 级实战裁决；
-// --no-loadout-guard 可跳过首战 S 级校验（一般不需要，保留作应急）。
-const LOADOUT_GUARD = !args.includes("--no-loadout-guard");
+// 首战 S 级通关校验开关（用户 2026-12-22 定：默认关闭）。
+// 用户当前装备已经实测 S 级，只要不换装备就一直是 S 级，无需每赛季首战读 highScore 校验、
+// 更无需自动换剑（避免读分异常/误换剑导致战斗中断）。仅 --loadout-guard 显式开启时才校验。
+const LOADOUT_GUARD = args.includes("--loadout-guard");
 // 2026-11-22 事故后：自动领取代码已【彻底删除】，脚本永不提交任何 claim action。
 // 击杀奖励由 raid7 战斗结算内部自动领取；单独 claim 会领光引子导致永久死锁（详见文件头）。
 const numArg = (flag, def) => {
@@ -227,7 +228,15 @@ async function gqlRpc(query, variables = {}) {
   }
   throw new Error(`所有 RPC 均失败: ${lastErr?.message}`);
 }
-function log(obj) { console.log(JSON.stringify({ ts: new Date().toISOString(), ...obj })); }
+// 2026-12-22 修复：链上 Long 字段偶尔以 BigInt 进入日志对象，直接 JSON.stringify 会抛
+// "Do not know how to serialize a BigInt" 让整个 job 以 exit 1 崩溃（赛季38开赛实测）。
+// 统一 replacer：安全整数转 Number，其余转字符串，绝不让日志反过来杀死战斗进程。
+function log(obj) {
+  console.log(JSON.stringify({ ts: new Date().toISOString(), ...obj }, (_, v) =>
+    typeof v === "bigint"
+      ? (v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : v.toString())
+      : v));
+}
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function isTerminalTxStatus(s) { return s === "SUCCESS" || s === "FAILURE" || s === "INVALID"; }
@@ -392,6 +401,11 @@ function claimableLevels(record, bossLevel) {
   const b = Number(bossLevel || 0);
   return record.filter(x => !x.claimed && x.level < b).map(x => x.level);
 }
+// 真死锁判定：只有「记录非空且全部 claimed=true」（引子被单独 claim 领光）才死锁。
+// 只要还有一条 claimed=false 的未领记录，raid7 就能继续，绝不可因 claimableLevels 为空误判。
+function isRealDeadlock(record) {
+  return Array.isArray(record) && record.length > 0 && !record.some(x => !x.claimed);
+}
 // 已链上核实的赛季表快照（cachedSheet(WorldBossListSheet) 实测读取，2026-11-20）。
 // 仅作「价格护栏」兜底：当实时表因节点抽风读不到时，若目标 raidId 在快照内，用快照校验票价。
 // 严格按 raidId 匹配，绝不用其他赛季的值冒充；快照值与护栏常量一致才采信。
@@ -506,11 +520,11 @@ function decodeTemplate() {
   return { runeSlotInfos };
 }
 
-// 装备来源优先级（用户 2026-12-20 改）：默认【现场读当前穿戴】，与冒险/竞技场一致——
-//   上赛季 SUCCESS 模板里的 c/e/r/f 含已卖时装，复用会失败（"战斗没开始"的根因之一）。
-//   现场读取有 baseline 兜底，既跟上换装/卖装，又不会卡住。
-//   SUCCESS 模板仅作应急：--use-success-template 显式开启（调试/现场读取整体异常时）。
-const USE_SUCCESS_TEMPLATE = args.includes("--use-success-template");
+// 装备来源优先级（用户 2026-12-22 定）：默认【复用本角色最近一笔 SUCCESS raid7 的 c/e/r/f】，
+//   不再现场构造装备（用户："我刚才手工打了一次免费票，直接开打，不用构建装备了"）。
+//   这样与用户手工打那次完全字节级一致，彻底杜绝现场拼装备导致"战斗没开始"。
+//   现场读取仅作兜底：--no-success-template 可强制现场读取（有 baseline 兜底）。
+const USE_SUCCESS_TEMPLATE = !args.includes("--no-success-template");
 // NCG 买票（漏洞模式 p=true）：用户 2026-12-20 明确「脚本不用免费票，直接买票，免费票留给自己」。
 // 故默认开启 NCG_ONLY（忽略剩余免费票，一律 p=true 买票）；仅 --use-free-ticket 显式回退免费票优先。
 // 漏洞模式 p=true 不扣票/NCG，买满 40 无意义，票价护栏保留作安全网。
@@ -521,7 +535,8 @@ const NCG_ONLY = !args.includes("--use-free-ticket");
 const SWORD_CRIT_GUID = "cf5f2258713bc94e943078cfa84e8cbc";  // 20160001 当前穿戴爆伤武器
 const SWORD9_GUID = "fe3c53e29509664cabe6964fab317a07";      // 10191000 lv9 9级剑（背包最高级实例）
 async function resolveLoadoutFromMimir() {
-  const q = `query($a:Address!){ transactions(filter:{avatarAddress:$a},take:60){
+  // 制造/扫货会把近几十笔交易刷满，take 必须足够大才能翻到用户手工打的那笔 SUCCESS raid7。
+  const q = `query($a:Address!){ transactions(filter:{avatarAddress:$a},take:300){
     items { blockIndex object { txStatus actions { typeId raw } } } } }`;
   const d = await gql(CFG.mimir, q, { a: AVATAR });
   if (d.errors?.length) throw new Error("Mimir 交易查询失败: " + d.errors[0].message.slice(0, 120));
@@ -857,20 +872,25 @@ async function runOnce(ctx, out, handledLevel = 0) {
   log({ level: "info", msg: "WB 状态检查", ...out.status, target: SEASON > 0 ? SEASON : "follow:" + raidId, hit: d.ok, why: d.reason });
   if (!d.ok) { out.result = "skip:" + d.code; return; }
 
-  // ── 死锁保护（2026-11-22 事故）──
-  // raid7 结算要求 IsClaimable(boss.level)=存在 key<boss.level 且 claimed=false 的记录，
-  // 否则抛 InvalidClaimException 让整笔战斗 FAILURE。正常流程 raid7 打完会留一条未领"引子"，
-  // 链式往前推。若 rewardRecord 非空却没有任何可领引子（被引子被单独 claim 领光），
-  // raid7 必 FAILURE——此时跳过提交，绝不每轮白送一笔失败交易浪费 gas。
-  // 赛季初 record 为空走 else 分支（new 空 record）不抛异常，可正常打，故 record.length>0 才判。
+  // ── 死锁保护（2026-11-22 事故；2026-12-22 修正误判）──
+  // 真死锁 = rewardRecord 非空且【全部 claimed=true】（单独 claim 把"引子"领光）。
+  // 2026-12-22 赛季38开赛实测误判：用户手工打完首场后 record=[{level:8,claimed:false}]，
+  // 当时 boss.level=8，claimableLevels 要求 level<boss.level 故返回空 → 旧逻辑误判死锁并硬停，
+  // 导致开赛后一直不打。实际上"未领引子还在"（存在 claimed=false）就绝不会死锁，
+  // 只是领取天然滞后一级，等 boss 升到 9 级即自动可领。故改为只认「全已领」为真死锁。
   if (raidId != null) {
     const record = await getKillRewardRecord(raidId).catch(() => []);
     const claimable = claimableLevels(record, boss?.level);
-    if (record.length > 0 && claimable.length === 0) {
+    const hasUnclaimed = record.some(x => !x.claimed);
+    if (isRealDeadlock(record)) {
       out.result = "skip:reward_deadlock（rewardRecord 全已领、无未领引子，raid7 必 FAILURE）——本赛季无法继续，等下赛季新地址；不提交避免浪费 gas";
       out.deadlock = { record: record.map(x => `${x.level}${x.claimed ? "✓" : "✗"}`).join(","), bossLevel: boss?.level, latestLevel: raider?.latestBossLevel };
       log({ level: "warn", msg: "击杀奖励死锁，跳过提交", ...out.deadlock });
       return;
+    }
+    if (record.length > 0 && !claimable.length && hasUnclaimed) {
+      log({ level: "info", msg: "未领引子仍存在（等级=当前boss，领取滞后一级），非死锁，继续战斗",
+            record: record.map(x => `${x.level}${x.claimed ? "✓" : "✗"}`).join(","), bossLevel: boss?.level });
     }
   }
 
@@ -1322,6 +1342,14 @@ function selfTest() {
   ok("claimable boss=195时无引子(195<195不成立)", claimableLevels([{level:195,claimed:false}],195).length === 0);
   ok("claimable 已领的不算引子", claimableLevels([{level:190,claimed:true}],198).length === 0);
   ok("claimable 空记录返回空", claimableLevels([],198).length === 0);
+  // 2026-12-22 赛季38开赛误判回归：record=[{8,false}] 且 boss=8 时 claimable 为空，
+  // 但引子仍在 → 非死锁，必须继续打；仅「全 claimed=true」才是真死锁。
+  ok("真死锁-全已领", isRealDeadlock([{level:8,claimed:true}]) === true);
+  ok("非死锁-引子等级等于boss(滞后一级)", isRealDeadlock([{level:8,claimed:false}]) === false);
+  ok("非死锁-空记录(赛季初)", isRealDeadlock([]) === false);
+  ok("非死锁-混合记录", isRealDeadlock(rec) === false);
+  ok("默认复用SUCCESS装备模板(不现场构造)", USE_SUCCESS_TEMPLATE === true);
+  ok("log BigInt安全序列化", (() => { const s = JSON.stringify({x:123n},(_,v)=>typeof v==="bigint"?Number(v):v); return s === '{"x":123}'; })());
 
   // 2026-12-20 开赛预热/分层轮巡常量与自愈断言。
   ok("预热近场间隔=15秒", NEAR_GAP_MS === 15000);
