@@ -193,7 +193,7 @@ const NEAR_WINDOW_BLOCKS = Math.max(1, Math.trunc(numArg("--near-window-blocks",
 // 远场"直接跳过"阈值块数：距开始超过它，连预热都不做（gate 层用；脚本层也据此低频）。
 const FAR_SKIP_BLOCKS = Math.max(NEAR_WINDOW_BLOCKS, Math.trunc(numArg("--far-skip-blocks", 100000)));
 const NEAR_GAP_MS = Math.max(1000, numArg("--near-gap-ms", 15000));   // 近场每15秒轮巡（用户要求）
-const FAR_GAP_MS = Math.max(1000, numArg("--far-gap-ms", 60000));     // 远场低频兜底
+const FAR_GAP_MS = Math.max(1000, numArg("--far-gap-ms", 300000));    // 远场低频兜底（5分钟，GitHub schedule不可靠时靠预热链覆盖）
 // 开赛诊断：过了起始块仍读不到 raidId 达此块数就告警（自愈诊断，默认 60 块≈8分钟）
 const START_DIAG_BLOCKS = Math.max(1, Math.trunc(numArg("--start-diag-blocks", 60)));
 // 预热独立预算（秒）：与战斗预算分开计，避免预热吃掉蹲守时间。默认30分钟足够覆盖近场窗口。
@@ -1353,7 +1353,7 @@ function selfTest() {
 
   // 2026-12-20 开赛预热/分层轮巡常量与自愈断言。
   ok("预热近场间隔=15秒", NEAR_GAP_MS === 15000);
-  ok("预热远场间隔=60秒", FAR_GAP_MS === 60000);
+  ok("预热远场间隔=5分钟", FAR_GAP_MS === 300000);
   ok("近场窗口=120块(≈16分钟)", NEAR_WINDOW_BLOCKS === 120);
   ok("赛季38起始块=12214301", SEASON_START_BLOCK === 0 || SEASON_START_BLOCK === 12214301);
   ok("hostOf 提取短节点名", hostOf("https://heimdall6.9capi.com/graphql") === "heimdall6");

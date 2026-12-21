@@ -113,8 +113,11 @@ jobs:
           case "$AB" in ''|*[!0-9]*) AB="0";; esac
           START="${SEASON_START:-12214301}"       # 赛季38起始块，可用 repo variable 覆盖
           case "$START" in ''|*[!0-9]*) START="12214301";; esac
-          NEAR="${NEAR_WINDOW:-120}"              # 近场窗口块数（8s/块 → 120块≈16分钟）
-          case "$NEAR" in ''|*[!0-9]*) NEAR="120";; esac
+          # 2026-12-22 实测：GitHub Actions schedule 在高峰期可延迟 7~9 小时（非每5分钟准点），
+          # 故 gate 放行窗口扩大到 5400 块≈12小时，提前进入预热接力链；
+          # 脚本内远场 5 分钟低频探测、临近开赛 120 块(≈16分钟)才切 15 秒轮巡，不会密集刷。
+          NEAR="${NEAR_WINDOW:-5400}"             # gate 放行窗口块数（8s/块 → 5400块≈12小时）
+          case "$NEAR" in ''|*[!0-9]*) NEAR="5400";; esac
           echo "arm_block=$AB season_start=$START near_window=$NEAR"
           # 手工演练(dry_run=true)不设闸门，便于随时验证流程
           if [ "$EVENT" = "workflow_dispatch" ] && [ "$DRY" = "true" ]; then
@@ -211,7 +214,7 @@ jobs:
           # 300级停手：脚本默认 boss≥300 停手；仅显式勾选 force_rank 才 --force-rank 启动 rank 连续打。
           if [ "$FORCE_RANK" = "true" ]; then EXTRA="$EXTRA --force-rank"; fi
           START="${SEASON_START:-12214301}"; case "$START" in ''|*[!0-9]*) START="12214301";; esac
-          NEAR="${NEAR_WINDOW:-120}"; case "$NEAR" in ''|*[!0-9]*) NEAR="120";; esac
+          NEAR="${NEAR_WINDOW:-120}"; case "$NEAR" in ''|*[!0-9]*) NEAR="120";; esac  # 脚本内15秒近场轮巡窗口(≈16分钟)
           NGAP="${NEAR_GAP:-15000}"; case "$NGAP" in ''|*[!0-9]*) NGAP="15000";; esac
           if [ "$EVENT" = "workflow_dispatch" ] && [ "$DRY" = "true" ]; then
             EXTRA="$EXTRA --dry-run"
