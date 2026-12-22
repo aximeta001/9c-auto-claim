@@ -124,10 +124,16 @@ jobs:
           if [ "$EVENT" = "workflow_dispatch" ] && [ "$DRY" = "true" ]; then
             echo "armed=true" >> "$GITHUB_OUTPUT"; echo "手工演练：跳过区块闸门"; exit 0
           fi
-          TIP=$(curl -s -m 20 -X POST 'https://heimdall6.9capi.com/graphql' \
-            -H 'Content-Type: application/json' \
-            --data-raw '{"query":"{ nodeStatus { tip { index } } }"}' \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["nodeStatus"]["tip"]["index"])' 2>/dev/null)
+          # 2026-12-22 修复：单靠 heimdall6 且 pipefail 下 curl 失败会直接 exit 1 杀掉整个 job，
+          # 导致后面的 "tip 探测失败放行" 兜底形同虚设 → 12 小时断链。改多节点 + || true 容错。
+          TIP=""
+          for NODE in 'https://heimdall-rpc-1.nine-chronicles.com/graphql' 'https://heimdall6.9capi.com/graphql' 'https://heimdall7.9capi.com/graphql'; do
+            TIP=$(curl -s -m 15 -X POST "$NODE" \
+              -H 'Content-Type: application/json' \
+              --data-raw '{"query":"{ nodeStatus { tip { index } } }"}' \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["nodeStatus"]["tip"]["index"])' 2>/dev/null || true)
+            if [ -n "$TIP" ]; then break; fi
+          done
           echo "当前 tip=$TIP"
           if [ -z "$TIP" ]; then
             echo "armed=true" >> "$GITHUB_OUTPUT"; echo "tip 探测失败，放行由脚本层多节点兜底"; exit 0
