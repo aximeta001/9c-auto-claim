@@ -9,8 +9,10 @@ name: 9C World Boss 自动战斗 (Heimdall)
 #       [steady] 30~50       每8秒打、不看升级（2026-12-22 从16秒统一到8秒，漏洞模式不扣票/NCG）；
 #       [kill]   boss≥50     击杀奖励阶段：源码触发条件 LatestBossLevel<boss.level，盯升级才打；
 #                            8s 轮询快速发现升级（boss 全服推动会连跳，15s 会漏中间级）；
-#       [cap]    boss≥300    【用户要求停手】，本季不再打 rank 阶段（后期自行规划次数）；
-#                            如需临时启动 300+ 战斗，勾 force_rank 进入 rank 连续打。
+#       [final]  boss=300    用户 2026-12-22 澄清「300级停=把300级也打了」：连续打穿最后一级，
+#                            结算内部自动领掉 299/300 级击杀奖励，boss 升到 301；
+#       [cap]    boss≥301    【用户要求停手】，本季不再打 rank 阶段（后期自行规划次数）；
+#                            如需临时启动 301+ 战斗，勾 force_rank 进入 rank 连续打。
 #   · 门票（用户 2026-12-20 改）：一律 NCG 买票（p=true，漏洞模式不扣票/NCG），脚本不碰免费票
 #     （免费票留用户自己打）。买票前护栏校验 ticket_price=1/additional=0/max=40，读不到/不符→不买。
 #   · 首次入场水晶：action 服务端自动扣（entranceFee×level²），脚本不额外构造。
@@ -43,11 +45,11 @@ name: 9C World Boss 自动战斗 (Heimdall)
 #     · getRaidId 跨3节点重试，杜绝单点抽风误判空档；过起始块仍读不到会醒目告警；
 #     · 一旦本 job 确认开赛，之后的 gap 只按节点抽风处理、继续多节点重试，绝不硬停；
 #     · 预热预算耗尽交棒重燃再探；开赛后连续 gap 每10轮告警一次。
-#   停止（仅硬停止才不接力）：赛季末 / 赛季不符 / 死锁 / 300级停手。
+#   停止（仅硬停止才不接力）：赛季末 / 赛季不符 / 死锁 / 300级打穿后停手(boss≥301)。
 #         战斗成功 / 未定论 / 单笔失败 / 未升级 / 首战未达S级 / 开赛后短暂gap 一律继续蹲。
 #   保险：schedule 每 5 分钟只作「接力链意外断裂时重新点火」，默认走漏洞模式。
 #   断链自检（2026-12-22）：schedule 每 5 分钟先只读链上 boss.level / raider.latestBossLevel，
-#     若 boss<300 停手线、落后≥2级、且无活跃/排队 job，则强制 dispatch 真跑并 ::error:: 标红告警，
+#     若 boss<301 停手线、落后≥2级、且无活跃/排队 job，则强制 dispatch 真跑并 ::error:: 标红告警，
 #     5 分钟内自愈，无需等人工发现；探测全程多节点容错，绝不因单点失败杀 job。
 #
 # 交易终态只认 SUCCESS / FAILURE / INVALID 且须带 blockIndex（跨节点复核，杜绝伪 INVALID）。
@@ -81,7 +83,7 @@ on:
         type: boolean
         default: false
       force_rank:
-        description: '默认不勾选=boss≥300 停手（用户要求）。勾选后临时启动 300+ 伤害占比连续打（后期自行规划次数时用）'
+        description: '默认不勾选=boss≥301 停手（300级打穿后停）。勾选后临时启动 301+ 伤害占比连续打（后期自行规划次数时用）'
         type: boolean
         default: false
 
@@ -168,7 +170,7 @@ jobs:
           )
           read -r TIP RAID BOSS LATEST <<< "$STATS"
           echo "断链自检: tip=$TIP raid=$RAID boss=$BOSS latest=$LATEST"
-          CAP="${CAP_LEVEL:-300}"; case "$CAP" in ''|*[!0-9]*) CAP="300";; esac
+          CAP="${CAP_LEVEL:-301}"; case "$CAP" in ''|*[!0-9]*) CAP="301";; esac
           if [ -z "$BOSS" ] || [ "$BOSS" -le 0 ] || [ "$BOSS" -ge "$CAP" ] || [ "$LATEST" -lt 0 ]; then
             echo "断链自检：空档期或已达停手线($CAP)，跳过"; exit 0
           fi
@@ -325,7 +327,8 @@ jobs:
           # 门票（用户 2026-12-20）：脚本默认一律 NCG 买票（漏洞模式 p=true）。
           # 仅显式勾选 use_free_ticket 才回退 --use-free-ticket（免费票优先），schedule 重燃永远走漏洞模式。
           if [ "$USE_FREE" = "true" ] && [ "$EVENT" != "schedule" ]; then EXTRA="$EXTRA --use-free-ticket"; fi
-          # 300级停手：脚本默认 boss≥300 停手；仅显式勾选 force_rank 才 --force-rank 启动 rank 连续打。
+          # 300级打穿后停手：脚本默认 boss≥301 停手（boss=300 连续打穿领 299/300 级奖励）；
+          # 仅显式勾选 force_rank 才 --force-rank 启动 301+ rank 连续打。
           if [ "$FORCE_RANK" = "true" ]; then EXTRA="$EXTRA --force-rank"; fi
           START="${SEASON_START:-12214301}"; case "$START" in ''|*[!0-9]*) START="12214301";; esac
           NEAR="${NEAR_WINDOW:-120}"; case "$NEAR" in ''|*[!0-9]*) NEAR="120";; esac  # 脚本内15秒近场轮巡窗口(≈16分钟)
