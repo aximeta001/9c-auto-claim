@@ -46,6 +46,9 @@ name: 9C World Boss 自动战斗 (Heimdall)
 #   停止（仅硬停止才不接力）：赛季末 / 赛季不符 / 死锁 / 300级停手。
 #         战斗成功 / 未定论 / 单笔失败 / 未升级 / 首战未达S级 / 开赛后短暂gap 一律继续蹲。
 #   保险：schedule 每 5 分钟只作「接力链意外断裂时重新点火」，默认走漏洞模式。
+#   断链自检（2026-12-22）：schedule 每 5 分钟先只读链上 boss.level / raider.latestBossLevel，
+#     若 boss<300 停手线、落后≥2级、且无活跃/排队 job，则强制 dispatch 真跑并 ::error:: 标红告警，
+#     5 分钟内自愈，无需等人工发现；探测全程多节点容错，绝不因单点失败杀 job。
 #
 # 交易终态只认 SUCCESS / FAILURE / INVALID 且须带 blockIndex（跨节点复核，杜绝伪 INVALID）。
 # 私钥：与领奖/扫货/AB/无限塔共用同一 keystore Secrets，runner 内临时解密，job 结束即销毁。
@@ -95,6 +98,107 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360       # > 5.5h 蹲守预算，< GitHub 单 job 6h 上限
     steps:
+      # ── 断链自检（2026-12-22 新增）：接力链意外断裂时 5 分钟内自愈 ──
+      # 背景：赛季38曾因交棒输出 BigInt 崩溃 + gate 单节点 curl 失败断链约 4 小时，
+      # 期间 boss 从 250 升到 283 而用户停在 250，直到人工询问才发现。
+      # 原理：schedule 每 5 分钟触发本步骤，只读链上 boss.level 与 raider.latestBossLevel；
+      #   若仍在停手线以下、落后 ≥2 级、且无其他活跃/排队 job，则强制 dispatch 真跑并标红告警。
+      #   所有网络调用均多节点/容错，绝不因探测失败杀掉 job。
+      - name: 断链自检（落后≥2级且无活跃job时强制重燃）
+        id: selfheal
+        env:
+          DISPATCH_TOKEN: ${{ secrets.NC_DISPATCH_TOKEN || github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          AVATAR: ${{ vars.NC_AVATAR }}
+          CAP_LEVEL: ${{ vars.NC_WB_CAP_LEVEL }}
+        run: |
+          STATS=$(python3 - <<'PY' || true
+          import json, hmac, hashlib, urllib.request, os, sys
+          NODES = [
+            "https://heimdall-rpc-1.nine-chronicles.com/graphql",
+            "https://heimdall6.9capi.com/graphql",
+            "https://heimdall7.9capi.com/graphql",
+          ]
+          RC = "0x0000000000000000000000000000000000000015"
+          AV = os.environ.get("AVATAR") or "0xAC9D450C69dF27ee290C90EC61c4B76154b0A21c"
+          def derive(h, s):
+              return "0x" + hmac.new(s.encode(), bytes.fromhex(h[2:]), hashlib.sha1).hexdigest()
+          def gq(node, q, v=None):
+              req = urllib.request.Request(node,
+                  data=json.dumps({"query": q, "variables": v or {}}).encode(),
+                  headers={"Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=10) as r:
+                  return json.load(r)
+          tip = None
+          for node in NODES:
+              try:
+                  d = gq(node, "{ nodeStatus { tip { index } } }")
+                  t = (d.get("data") or {}).get("nodeStatus", {}).get("tip", {}).get("index")
+                  if t is not None:
+                      tip = int(t); break
+              except Exception as e:
+                  print("tip probe fail:", node, e, file=sys.stderr)
+          if tip is None:
+              print("-1 -1 -1 -1"); sys.exit(0)
+          raid = None
+          for node in NODES:
+              try:
+                  d = gq(node, "query($b:Long!){ stateQuery { raidId(blockIndex:$b) } }", {"b": tip})
+                  r = (d.get("data") or {}).get("stateQuery", {}).get("raidId")
+                  if r is not None:
+                      raid = int(r); break
+              except Exception as e:
+                  print("raid probe fail:", node, e, file=sys.stderr)
+          if raid is None:
+              print(tip, -1, -1, -1); sys.exit(0)
+          ba, ra = derive(RC, str(raid)), derive(AV, str(raid))
+          boss = latest = -1
+          for node in NODES:
+              try:
+                  d = gq(node, "query($b:Address!,$r:Address!){ stateQuery { worldBossState(bossAddress:$b){level} raiderState(raiderAddress:$r){latestBossLevel} } }", {"b": ba, "r": ra})
+                  sq = (d.get("data") or {}).get("stateQuery") or {}
+                  b = sq.get("worldBossState") or {}; r = sq.get("raiderState") or {}
+                  if b.get("level") is not None and r.get("latestBossLevel") is not None:
+                      boss, latest = int(b["level"]), int(r["latestBossLevel"]); break
+              except Exception as e:
+                  print("state probe fail:", node, e, file=sys.stderr)
+          print(tip, raid, boss, latest)
+          PY
+          )
+          read -r TIP RAID BOSS LATEST <<< "$STATS"
+          echo "断链自检: tip=$TIP raid=$RAID boss=$BOSS latest=$LATEST"
+          CAP="${CAP_LEVEL:-300}"; case "$CAP" in ''|*[!0-9]*) CAP="300";; esac
+          if [ -z "$BOSS" ] || [ "$BOSS" -le 0 ] || [ "$BOSS" -ge "$CAP" ] || [ "$LATEST" -lt 0 ]; then
+            echo "断链自检：空档期或已达停手线($CAP)，跳过"; exit 0
+          fi
+          GAP=$((BOSS - LATEST))
+          if [ "$GAP" -lt 2 ]; then
+            echo "断链自检：落后 $GAP 级（正常），跳过"; exit 0
+          fi
+          ACTIVE=$(curl -sS -m 30 -H "Authorization: Bearer $DISPATCH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/actions/runs?per_page=20" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print(sum(1 for r in d.get("workflow_runs",[]) if r["id"]!=int(sys.argv[1]) and r["status"] in ("in_progress","queued") and r["path"].endswith("world-boss.yml")))' "$RUN_ID" 2>/dev/null || true)
+          ACTIVE="${ACTIVE:-0}"
+          if [ "$ACTIVE" != "0" ]; then
+            echo "断链自检：落后 $GAP 级，但已有 $ACTIVE 个活跃/排队 job，不重复触发"; exit 0
+          fi
+          echo "::error::断链自检：boss ${BOSS} 级、已打 ${LATEST} 级（落后 ${GAP} 级），无活跃 job，强制重燃"
+          CODE=$(curl -sS -m 25 -o "$RUNNER_TEMP/selfheal_resp.txt" -w "%{http_code}" -X POST \
+            -H "Authorization: Bearer $DISPATCH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -d '{"ref":"main","inputs":{"dry_run":"false","season":"auto","arm_block":"0","use_free_ticket":"false","force_rank":"false"}}' \
+            "https://api.github.com/repos/$REPO/actions/workflows/world-boss.yml/dispatches") || CODE="000"
+          echo "断链自检 dispatch HTTP=$CODE"
+          if [ "$CODE" != "204" ] && [ "$CODE" != "200" ]; then
+            echo "::error::断链自检重燃失败 HTTP=$CODE，请人工检查"
+            head -c 300 "$RUNNER_TEMP/selfheal_resp.txt" 2>/dev/null || true
+          fi
+          # 让 gate 及后续所有步骤跳过，当前 run 立即结束，把 concurrency 槽位让给新 job
+          echo "armed=false" >> "$GITHUB_OUTPUT"
+          exit 0
+
       # ── 前置闸门（2026-12-20 分层探测）：远场秒退省成本，近场才拉起 watch ──
       # 赛季起始块确定（38季=12214301），无需在整个空档期每5分钟都 checkout+装依赖+解密密钥。
       #   · 远场（距开赛 > NEAR_WINDOW 块）：整个 job 秒退，只做一次 curl，成本近零；
@@ -102,6 +206,7 @@ jobs:
       #   · 显式 arm_block（应急）优先：仍按 tip≥arm_block 放行。
       - name: 分层探测是否进入作战窗口
         id: gate
+        if: steps.selfheal.outputs.armed != 'false'
         env:
           EVENT: ${{ github.event_name }}
           DRY: ${{ inputs.dry_run }}
