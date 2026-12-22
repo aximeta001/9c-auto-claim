@@ -319,14 +319,13 @@ async function getRaidId(blockIndex) {
 function hostOf(url) { try { return new URL(url).hostname.split(".")[0]; } catch (_) { return "node"; } }
 // 自愈诊断用的进程内状态（单次 job 生命周期）
 const RAIDS = { lastProbe: "" };
-// 方案2 周期压缩：单轮内不变量缓存，减少每轮多节点串行查询（不改变交易频率）。
+// 方案2 周期压缩：整季装备/符文不变，首场构造成功后直接沿用同一 actionValue，
+// 无需每轮现场读库存+构造（不改变交易频率）。只在脚本主动换剑/失败诊断要求刷新/换赛季时重建。
 //   · agentAddress / 赛季表行：一场内不变
-//   · raid7 actionValue：装备/符文在 60s TTL 内不变；失败诊断或换剑意图时失效
 const WATCH_CACHE = {
   agentAddress: null,
   seasonRowByRaid: new Map(),
   actionByPayNcg: new Map(),
-  actionTtlMs: 30 * 60 * 1000, // 整季装备符文不变，30 分钟 TTL 仅作长时防陈旧保险
   seasonRowTtlMs: 120000, // cachedSheet 常失败并重试 5 轮×3 节点，短 TTL 兜底避免每轮卡数十秒
 };
 async function cachedSeasonRow(raidId) {
@@ -919,15 +918,13 @@ async function runOnce(ctx, out, handledLevel = 0) {
     }
   }
 
-  // 装备/符文来源（2026-12-22 方案2 缓存）：整季装备符文不变，无需每笔交易现场重读库存+
-  // 构造 action（多节点串行，是单轮耗时大头）。按 raidId+payNcg 缓存 actionValue，
-  // 赛季切换 / 失败诊断要求刷新装备 / 换剑意图 时立即失效；30 分钟 TTL 仅作长时防陈旧保险。
+  // 装备/符文来源（2026-12-22 方案2）：整季不变，首场构造后直接沿用同一 actionValue，
+  // 不设 TTL、不每轮现场重读库存；仅脚本主动换剑 / 失败诊断要求刷新 / 换赛季时重建。
   const isFirstBattle = isFirstBattleOfSeason(raider.latestBossLevel);
   const cacheKey = `${raidId}:${d.payNcg}`;
   const cachedAction = WATCH_CACHE.actionByPayNcg.get(cacheKey);
   let actionValue = null, buildMode = "cached-season-loadout";
-  if (!HEAL.wantSword && !HEAL.baselineForced && cachedAction &&
-      cachedAction.raidId === raidId && Date.now() - cachedAction.at < WATCH_CACHE.actionTtlMs) {
+  if (!HEAL.wantSword && !HEAL.baselineForced && cachedAction && cachedAction.raidId === raidId) {
     actionValue = cachedAction.value;
   }
   if (!actionValue) {
