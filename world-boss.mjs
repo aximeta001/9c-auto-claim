@@ -12,10 +12,11 @@
  *       `if (raiderState.LatestBossLevel < bossState.Level)`。盯 boss 升级才打、水位防链上滞后重复打同一级。
  *       2026-12-22: 轮询 15s→8s——boss 由全服推动会连跳（52→55 漏 53/54），8s 更快发现升级、减少漏级；
  *       未升级不提交，故不增加交易数。
- *     [final]  boss = 300         —— 用户 2026-12-22 澄清「300级停=把300级也打了」：
- *       300 级连续打穿（不看升级），raid7 结算内部自动领掉 299/300 级击杀奖励，boss 升到 301；
- *     [cap]    boss ≥ 301         —— 300 级打穿后【停手】，本季不再打 rank 阶段（后期自行规划次数）；
- *       如需临时启动 301+ 战斗，传 --force-rank 进入 rank 连续打（伤害占比，不看等级）。
+ *     [final]  boss ≥ 300 且 latest < 300 —— 用户 2026-12-22 澄清「300级停=把300级也打了」：
+ *       300 级是 WorldBossGlobalHPSheet 最后一级，打穿后 HP 重置但等级不升，故只在 latest<300 时
+ *       连续打穿，结算内部领掉 299 级击杀奖励；300 级那条记录按源码是永久"引子"（key<300 才可领）。
+ *     [cap]    boss ≥ 300 且 latest ≥ 300 —— 300 级已打过【停手】，本季不再打 rank 伤害占比阶段
+ *       （后期自行规划次数）；如需临时启动 300+ 战斗，传 --force-rank 进入 rank 连续打。
  *   · 扫货链：进入 --watch 后进程内按档动态轮询（rush 8s / steady 16s / kill 15s），
  *     打完 SUCCESS 不退出、全程不断链。漏洞模式 p=true 不扣票/NCG，多打无所谓；本地水位
  *     handledLevel 只在 kill 阶段防链上滞后重复打同一级；预算耗尽 normal 交棒无缝续接。
@@ -178,11 +179,12 @@ const RUSH_LEVEL = Math.max(1, Math.trunc(numArg("--rush-level", 30)));
 const STEADY_LEVEL = Math.max(1, Math.trunc(numArg("--steady-level", 50)));
 const RUSH_GAP_MS = Math.max(8000, Math.trunc(numArg("--rush-gap-ms", 8000)));    // 早期连续打
 const STEADY_GAP_MS = Math.max(8000, Math.trunc(numArg("--steady-gap-ms", 8000))); // 2026-12-22: 中期16秒→8秒，与全程统一（漏洞模式不扣票/NCG，无降频必要）
-// 301 级停手线（用户 2026-12-22 澄清：「300级停」= 把 300 级这一级也打穿、领掉 300 级击杀奖励再停）：
-// boss=300 为最后一级，连续打穿（record 领 299/300 级），boss 升到 301 后停手，不再打 rank 阶段。
-// 用户后期自行规划次数；如需临时启动 301+ 战斗，传 --force-rank 强制开启 rank 连续打。
-const RANK_PHASE_LEVEL = Math.max(1, Math.trunc(numArg("--rank-phase-level", 301)));
-const FINAL_LEVEL = Math.max(1, RANK_PHASE_LEVEL - 1); // 300：最后一级打穿
+// 300 级最终等级（用户 2026-12-22 澄清：「300级停」= 把 300 级也打了）：
+// 300 是 HP 表最后一级，打穿只重置 HP、不升 301；击杀奖励 IsClaimable(level) 只认 key<level，
+// 故 300 级那条是永久引子，实际可领到 299 级。判定：boss≥300 且 latest<300 连续打穿（[final]），
+// latest≥300 即停手（[cap]），不再空转刷 rank 伤害。如需临时启动，传 --force-rank。
+const RANK_PHASE_LEVEL = Math.max(1, Math.trunc(numArg("--rank-phase-level", 300)));
+const FINAL_LEVEL = RANK_PHASE_LEVEL; // 300：最终等级
 const FORCE_RANK = args.includes("--force-rank");
 
 // ── 赛季开赛预热等待（用户 2026-12-20 新要求）──
@@ -270,7 +272,7 @@ function watchStopCode(result, ctx = {}) {
   // 之后的 gap 只可能是节点抽风（getRaidId 多节点暂未同步）→ 继续蹲，绝不因一次读不到就停。
   if (/^(skip:(season_end|season_mismatch)|skip:reward_deadlock|skip:rank_cap)/.test(r)) return "season_stop";
   if (r.startsWith("skip:gap")) return seasonStarted ? null : "season_stop";
-  // 2026-12-22：300级打穿后（boss≥301）停手（skip:rank_cap）——本季不再打，不接力。
+  // 2026-12-22：300级打过（boss≥300 且 latest≥300）停手（skip:rank_cap）——本季不再打，不接力。
   // 首战没打穿 S 级【不再硬停】：自动换9级剑重试，仍不达标也继续打（软校验），故归"继续蹲"。
   // 手工演练 / dry-run：不接力
   if (r.startsWith("dry-run")) return "dry_run";
@@ -830,23 +832,25 @@ function decide({ raidId, row, raider, boss, tip, season = SEASON, handledLevel 
   const bossLv = Number(boss.level);
   const chainLv = Number(raider.latestBossLevel || 0);
 
-  // ── 301 级停手线（用户 2026-12-22 澄清：「300级停」= 把 300 级也打穿、领掉 300 级奖励再停）──
-  // boss=300 属最后一级（[final] 连续打穿），boss ≥ 301 才停手，不再打 rank 伤害占比阶段。
+  // ── 300 级最终等级（用户 2026-12-22 澄清：「300级停」= 把 300 级也打了）──
+  // boss≥300 且 latest≥300：300 级已打过（299 级奖励已领、300 级已打穿）→ 停手，不空转刷 rank。
+  // boss≥300 且 latest<300：最后一级连续打穿（[final]），领掉 299 级奖励。
   // 仅显式 --force-rank 才进入 rank 连续打（应急/用户按需临时启动）。
-  if (Number.isFinite(bossLv) && bossLv >= RANK_PHASE_LEVEL && !FORCE_RANK) return {
-    ok: false, reason: `boss ${bossLv}≥${RANK_PHASE_LEVEL} 停手线——300级已打穿，本季不再打（--force-rank 可临时启动）`,
+  if (Number.isFinite(bossLv) && bossLv >= RANK_PHASE_LEVEL
+      && chainLv >= RANK_PHASE_LEVEL && !FORCE_RANK) return {
+    ok: false, reason: `boss ${bossLv}≥${RANK_PHASE_LEVEL} 且已打过300级(latest=${chainLv})——停手线，本季不再打（--force-rank 可临时启动）`,
     code: "rank_cap", bossLv, phase: "cap" };
 
   // ── 战斗节奏（用户 2026-12-20 定、2026-12-22 补 [final]）──
   // [rush]   boss < 30           连续打，不看升级：早期跳级快，漏一级就少一份奖励
   // [steady] 30 ≤ boss < 50      每8秒打，不看升级（原16秒→8秒，统一节奏；漏洞模式不扣票/NCG）
   // [kill]   50 ≤ boss < 300     盯升级才打：8s 轮询快速发现升级，水位防链上滞后重复
-  // [final]  boss = 300          连续打穿最后一级，领取 299/300 级击杀奖励（boss 升到 301 即停）
-  // [rank]   boss ≥ 301 && FORCE_RANK  连续打（应急模式）
+  // [final]  boss ≥ 300 且 latest < 300  连续打穿最后一级，领取 299 级击杀奖励
+  // [rank]   boss ≥ 300 && FORCE_RANK    连续打（应急模式）
   let phase;
   if (!Number.isFinite(bossLv)) phase = "kill";
   else if (bossLv >= RANK_PHASE_LEVEL && FORCE_RANK) phase = "rank";
-  else if (bossLv === FINAL_LEVEL) phase = "final";
+  else if (bossLv >= FINAL_LEVEL) phase = "final";
   else if (bossLv < RUSH_LEVEL) phase = "rush";
   else if (bossLv < STEADY_LEVEL) phase = "steady";
   else phase = "kill";
@@ -1100,7 +1104,7 @@ async function main() {
       }
     }
     const started = Date.now();
-    log({ level: "info", msg: "进入 WB 节奏蹲守（rush: boss<30 每8秒连打；steady: 30~50 每8秒；kill: 50~299 盯升级8秒轮询；final: boss=300 连续打穿；boss≥301 停手）",
+    log({ level: "info", msg: "进入 WB 节奏蹲守（rush: boss<30 每8秒连打；steady: 30~50 每8秒；kill: 50~299 盯升级8秒轮询；final: boss≥300 且 latest<300 连打；boss≥300 且 latest≥300 停手）",
           season: SEASON > 0 ? SEASON : "follow", gapMs: GAP_MS, rushGapMs: RUSH_GAP_MS,
           steadyGapMs: STEADY_GAP_MS, budgetSec: Math.round(MAX_WATCH_MS / 1000),
           rankPhaseLevel: RANK_PHASE_LEVEL, forceRank: FORCE_RANK, ncgOnly: NCG_ONLY });
@@ -1138,9 +1142,9 @@ async function main() {
           const phaseLabel = { rush: `早期连续打（boss ${bossNow}<${RUSH_LEVEL}，每8秒）`,
             steady: `中期打（boss ${bossNow} 在 ${RUSH_LEVEL}~${STEADY_LEVEL}，每8秒）`,
             kill: `击杀奖励盯升级（boss ${bossNow} 在 ${STEADY_LEVEL}~${FINAL_LEVEL - 1}）`,
-            final: `300级打穿收尾（boss ${bossNow}=${FINAL_LEVEL}，连打领 299/300 级奖励）`,
+            final: `300级打穿收尾（boss ${bossNow}≥${FINAL_LEVEL} 且 latest<300，连打领 299 级奖励）`,
             rank: `伤害占比连续打（--force-rank，boss ${bossNow}≥${RANK_PHASE_LEVEL}）`,
-            cap: `停手线（boss ${bossNow}≥${RANK_PHASE_LEVEL}，本季不再打）` }[phase] || phase;
+            cap: `停手线（boss ${bossNow}≥${RANK_PHASE_LEVEL} 且已打过300级，本季不再打）` }[phase] || phase;
           log({ level: "info", msg: `阶段切换：${phaseLabel}`, bossLevel: bossNow, phase });
           announcedPhase = phase;
         }
@@ -1263,7 +1267,7 @@ function selfTest() {
   // ── 三档节奏（用户 2026-12-20）──
   ok("分界常量 rush=30", RUSH_LEVEL === 30);
   ok("分界常量 steady=50", STEADY_LEVEL === 50);
-  ok("停手线=301（300级打穿后停）", RANK_PHASE_LEVEL === 301 && FINAL_LEVEL === 300);
+  ok("最终等级=300（打过后停手）", RANK_PHASE_LEVEL === 300 && FINAL_LEVEL === 300);
   // rush 阶段（boss<30）：即使没升级也连续打。
   const dRush = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 5 }), boss: boss({ level: 5 }) });
   ok("rush阶段-未升级也连续打", dRush.ok === true && dRush.phase === "rush" && dRush.code === "hit");
@@ -1277,16 +1281,14 @@ function selfTest() {
   ok("kill阶段-未升级不打", dKill.ok === false && dKill.code === "no_level_up" && dKill.phase === "kill");
   const dKillUp = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 298 }), boss: boss({ level: 299 }) });
   ok("kill阶段-升级命中", dKillUp.ok === true && dKillUp.phase === "kill" && dKillUp.bossLv === 299);
-  // [final] boss=300：连续打穿最后一级、领 299/300 级奖励（即使 latest=300 也继续打，直到 boss 升到 301）。
-  const dFinal = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 300 }), boss: boss({ level: 300 }) });
-  ok("300级打穿收尾-未升级也连续打", dFinal.ok === true && dFinal.phase === "final" && dFinal.code === "hit");
-  const dFinalBehind = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 299 }), boss: boss({ level: 300 }) });
-  ok("300级打穿收尾-落后级命中", dFinalBehind.ok === true && dFinalBehind.phase === "final");
-  // boss≥301 停手（默认不 force-rank）→ skip:rank_cap。
-  const dCap301 = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 301 }), boss: boss({ level: 301 }) });
-  ok("300级打穿后(301)停手", dCap301.ok === false && dCap301.code === "rank_cap" && dCap301.phase === "cap");
+  // [final] boss≥300 且 latest<300：连续打穿最后一级、领 299 级奖励。
+  const dFinal = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 299 }), boss: boss({ level: 300 }) });
+  ok("300级收尾-latest<300连续打", dFinal.ok === true && dFinal.phase === "final" && dFinal.code === "hit");
+  // boss≥300 且 latest≥300：停手（300 级已打过，不空转刷 rank）。
+  const dCap300 = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 300 }), boss: boss({ level: 300 }) });
+  ok("300级已打过即停手", dCap300.ok === false && dCap300.code === "rank_cap" && dCap300.phase === "cap");
   const dCapOver = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 305 }), boss: boss({ level: 310 }) });
-  ok("超过301也停手", dCapOver.ok === false && dCapOver.code === "rank_cap");
+  ok("超过300也停手", dCapOver.ok === false && dCapOver.code === "rank_cap");
 
   // ── 本地水位防重复打同一级（仅 kill 阶段）──
   const dHandled = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 60 }), boss: boss({ level: 61 }), handledLevel: 61 });
