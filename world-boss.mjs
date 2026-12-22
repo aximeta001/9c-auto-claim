@@ -6,10 +6,12 @@
  *   · 三档战斗节奏（用户 2026-12-20 定，替代旧两阶段）：
  *     [rush]   boss < 30          —— 早期跳级快（实测1~20级约每级8~11秒），每8秒连续打一笔、不看升级，
  *       确保不漏任何一级奖励（链上单地址物理上限=每块1笔≈8秒）。
- *     [steady] 30 ≤ boss < 50     —— 每16秒打一笔、不看升级：降频避免"连续打频率过高数据异常"，
- *       仍能覆盖每级（此区间每级约30秒）。
+ *     [steady] 30 ≤ boss < 50     —— 每8秒打一笔、不看升级（2026-12-22 从16秒统一到8秒；
+ *       漏洞模式不扣票/NCG，无降频必要）。
  *     [kill]   boss ≥ 50          —— 击杀奖励阶段：源码 raid7 击杀奖励唯一触发条件
  *       `if (raiderState.LatestBossLevel < bossState.Level)`。盯 boss 升级才打、水位防链上滞后重复打同一级。
+ *       2026-12-22: 轮询 15s→8s——boss 由全服推动会连跳（52→55 漏 53/54），8s 更快发现升级、减少漏级；
+ *       未升级不提交，故不增加交易数。
  *     [cap]    boss ≥ 300         —— 用户要求到300级【停手】，本季不再打 rank 阶段（后期自行规划次数）；
  *       如需临时启动 300+ 战斗，传 --force-rank 进入 rank 连续打（伤害占比，不看等级）。
  *   · 扫货链：进入 --watch 后进程内按档动态轮询（rush 8s / steady 16s / kill 15s），
@@ -154,8 +156,11 @@ const numArg = (flag, def) => {
 const SEASON = Math.max(0, Math.trunc(numArg("--season", SEASON_DEFAULT)));
 // 启动门控：tip 到达 ARM_BLOCK 才真正开始打（用户要求约 11889221 之后）。ARM_BLOCK=0 关闭。
 const ARM_BLOCK = Math.max(0, Math.trunc(numArg("--arm-block", 0)));
-// 轮询间隔：按 boss 等级判定，等级由全球玩家推动，无需毫秒级抢；默认 60s。
-const GAP_MS = Math.max(10000, numArg("--gap-ms", 60000));
+// 轮询间隔：按 boss 等级判定，等级由全球玩家推动。
+// 2026-12-22 改造：kill 阶段盯升级从 15s 缩短到 8s——boss 由全服共同推动，可能在两次
+// 轮询间连跳多级（52→55），15s 会漏掉中间级（53/54）。8s 是全物理上限（单 signer 每块1笔≈8s），
+// 更快发现升级、减少连跳漏级；且 boss 未升级时不提交，不会增加交易数。
+const GAP_MS = Math.max(8000, numArg("--gap-ms", 8000));
 // 单个 job 长驻预算，单位「秒」，默认 5.5h（< 6h 上限），耗尽交棒。
 const MAX_WATCH_MS = Math.max(10, numArg("--max-watch-seconds", 330 * 60)) * 1000;
 // 扫货链：同一 boss 等级连续战斗失败(FAILURE/INVALID)达此次数就跳过该级、等下次升级，
@@ -163,14 +168,14 @@ const MAX_WATCH_MS = Math.max(10, numArg("--max-watch-seconds", 330 * 60)) * 100
 const MAX_LEVEL_RETRY = Math.max(1, Math.trunc(numArg("--max-level-retry", 3)));
 // ── 战斗节奏分档（用户 2026-12-20 最终确认）──
 // 早期等级跳得快（实测赛季37：1~20级约每级8~11秒），必须连续打才不漏级；
-// 但连续打频率太高数据会异常，故分三档逐步降频。后期升级慢，维持盯升级即可。
+// 2026-12-22 统一为 8 秒（漏洞模式不扣票/NCG，无降频必要；8s 是单地址物理上限）。
 //   [rush]   boss < 30   —— 连续打，每 8 秒一笔（链上单地址物理上限），不看是否升级
-//   [steady] 30 ≤ boss < 50 —— 每 16 秒一笔，不看是否升级（降频避免数据异常）
-//   [kill]   boss ≥ 50   —— 盯 boss 升级才打，GAP_MS 轮询（后期升级慢，无需连续）
+//   [steady] 30 ≤ boss < 50 —— 每 8 秒一笔，不看是否升级
+//   [kill]   boss ≥ 50   —— 盯 boss 升级才打，GAP_MS(8s) 轮询（boss 全服推动会连跳，需快速发现升级）
 const RUSH_LEVEL = Math.max(1, Math.trunc(numArg("--rush-level", 30)));
 const STEADY_LEVEL = Math.max(1, Math.trunc(numArg("--steady-level", 50)));
 const RUSH_GAP_MS = Math.max(8000, Math.trunc(numArg("--rush-gap-ms", 8000)));    // 早期连续打
-const STEADY_GAP_MS = Math.max(8000, Math.trunc(numArg("--steady-gap-ms", 16000))); // 中期降频
+const STEADY_GAP_MS = Math.max(8000, Math.trunc(numArg("--steady-gap-ms", 8000))); // 2026-12-22: 中期16秒→8秒，与全程统一（漏洞模式不扣票/NCG，无降频必要）
 // 300 级停手线（用户 2026-12-20 新要求）：boss 达到 300 立即停手，不再打 rank 阶段。
 // 用户后期自行规划次数；如需临时启动 300+ 战斗，传 --force-rank 强制开启 rank 连续打。
 const RANK_PHASE_LEVEL = Math.max(1, Math.trunc(numArg("--rank-phase-level", 300)));
@@ -811,8 +816,8 @@ function decide({ raidId, row, raider, boss, tip, season = SEASON, handledLevel 
 
   // ── 三档战斗节奏（用户 2026-12-20 定）──
   // [rush]   boss < 30           连续打，不看升级：早期跳级快，漏一级就少一份奖励
-  // [steady] 30 ≤ boss < 50      每16秒打，不看升级：降频避免数据异常，仍能覆盖每级
-  // [kill]   boss ≥ 50           盯升级才打：后期升级慢，无需连续，水位防链上滞后重复
+  // [steady] 30 ≤ boss < 50      每8秒打，不看升级（原16秒→8秒，统一节奏；漏洞模式不扣票/NCG）
+  // [kill]   boss ≥ 50           盯升级才打：8s 轮询快速发现升级，水位防链上滞后重复
   // [rank]   boss ≥ 300 && FORCE_RANK  连续打（应急模式）
   let phase;
   if (!Number.isFinite(bossLv)) phase = "kill";
@@ -840,7 +845,7 @@ function decide({ raidId, row, raider, boss, tip, season = SEASON, handledLevel 
       ok: false, reason: `票价护栏未通过（ticket_price=${row?.ticketPrice}, additional=${row?.additionalPrice}, max=${row?.maxPurchase}），不买票`, code: "ticket_unsafe", phase };
     payNcg = true; ticketMode = "ncg";
   }
-  const phaseLabel = { rush: "早期连续打", steady: "中期降频打", kill: "击杀奖励盯升级", rank: "伤害占比连续打" }[phase];
+  const phaseLabel = { rush: "早期连续打", steady: "中期连续打", kill: "击杀奖励盯升级", rank: "伤害占比连续打" }[phase];
   return {
     ok: true, phase, code: "hit",
     reason: `命中：${phaseLabel} boss ${bossLv}（链上latest=${chainLv}, 水位=${handledLevel}），${ticketMode}票`,
@@ -1056,7 +1061,7 @@ async function main() {
       }
     }
     const started = Date.now();
-    log({ level: "info", msg: "进入 WB 三档节奏蹲守（rush: boss<30 每8秒连打；steady: 30~50 每16秒；kill: boss≥50 盯升级；boss≥300 停手）",
+    log({ level: "info", msg: "进入 WB 三档节奏蹲守（rush: boss<30 每8秒连打；steady: 30~50 每8秒；kill: boss≥50 盯升级8秒轮询；boss≥300 停手）",
           season: SEASON > 0 ? SEASON : "follow", gapMs: GAP_MS, rushGapMs: RUSH_GAP_MS,
           steadyGapMs: STEADY_GAP_MS, budgetSec: Math.round(MAX_WATCH_MS / 1000),
           rankPhaseLevel: RANK_PHASE_LEVEL, forceRank: FORCE_RANK, ncgOnly: NCG_ONLY });
@@ -1091,7 +1096,7 @@ async function main() {
         out.phase = phase;
         if (announcedPhase !== phase) {
           const phaseLabel = { rush: `早期连续打（boss ${bossNow}<${RUSH_LEVEL}，每8秒）`,
-            steady: `中期降频打（boss ${bossNow} 在 ${RUSH_LEVEL}~${STEADY_LEVEL}，每16秒）`,
+            steady: `中期打（boss ${bossNow} 在 ${RUSH_LEVEL}~${STEADY_LEVEL}，每8秒）`,
             kill: `击杀奖励盯升级（boss ${bossNow}≥${STEADY_LEVEL}）`,
             rank: `伤害占比连续打（--force-rank，boss ${bossNow}≥${RANK_PHASE_LEVEL}）`,
             cap: `停手线（boss ${bossNow}≥${RANK_PHASE_LEVEL}，本季不再打）` }[phase] || phase;
@@ -1141,7 +1146,7 @@ async function main() {
         }
         // 未定论 / 未成功 / 未升级 / 票价护栏未通过：都继续蹲，下一轮重判。
       } catch (e) { log({ level: "warn", msg: "本轮检查异常，稍后重试", detail: e.message }); }
-      // 动态节奏：rush 每8秒、steady 每16秒、kill/rank 用 GAP_MS（默认15秒）。
+      // 动态节奏：rush/steady 每8秒、kill/rank 用 GAP_MS（默认8秒，盯升级轮询）。
       const curPhase = out.decision?.phase || out.phase;
       const gap = curPhase === "rush" ? RUSH_GAP_MS : curPhase === "steady" ? STEADY_GAP_MS : GAP_MS;
       await sleepMs(gap);

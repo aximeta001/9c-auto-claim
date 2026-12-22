@@ -6,8 +6,9 @@ name: 9C World Boss 自动战斗 (Heimdall)
 #
 #   · 三档战斗节奏（用户 2026-12-20 定，替代旧两阶段）：
 #       [rush]   boss<30     早期跳级快，每8秒连续打、不看升级，确保不漏任何一级奖励；
-#       [steady] 30~50       每16秒打、不看升级，降频避免"连续打频率过高数据异常"；
+#       [steady] 30~50       每8秒打、不看升级（2026-12-22 从16秒统一到8秒，漏洞模式不扣票/NCG）；
 #       [kill]   boss≥50     击杀奖励阶段：源码触发条件 LatestBossLevel<boss.level，盯升级才打；
+#                            8s 轮询快速发现升级（boss 全服推动会连跳，15s 会漏中间级）；
 #       [cap]    boss≥300    【用户要求停手】，本季不再打 rank 阶段（后期自行规划次数）；
 #                            如需临时启动 300+ 战斗，勾 force_rank 进入 rank 连续打。
 #   · 门票（用户 2026-12-20 改）：一律 NCG 买票（p=true，漏洞模式不扣票/NCG），脚本不碰免费票
@@ -207,7 +208,9 @@ jobs:
           NEAR_GAP: ${{ vars.NC_WB_NEAR_GAP_MS }}
         run: |
           set -o pipefail
-          EXTRA="--watch --gap-ms 15000"
+          # 2026-12-22: kill 盯升级轮询 15s→8s（boss 全服推动会连跳，15s 漏中间级如 52→55 漏 53/54）；
+          # 8s 是单 signer 每块1笔的物理上限，更快发现升级、减少漏级，且未升级不提交→不增交易数。
+          EXTRA="--watch --gap-ms 8000"
           # 门票（用户 2026-12-20）：脚本默认一律 NCG 买票（漏洞模式 p=true）。
           # 仅显式勾选 use_free_ticket 才回退 --use-free-ticket（免费票优先），schedule 重燃永远走漏洞模式。
           if [ "$USE_FREE" = "true" ] && [ "$EVENT" != "schedule" ]; then EXTRA="$EXTRA --use-free-ticket"; fi
