@@ -92,8 +92,8 @@ const CFG = {
     "https://heimdall7.9capi.com/graphql",
   ],
   mimir: "https://mimir.nine-chronicles.dev/heimdall/graphql/",
-  confirmTries: 15,
-  confirmIntervalMs: 5000,
+  confirmTries: 20,
+  confirmIntervalMs: 1500, // 2026-12-22 方案2：确认轮询 5s→1.5s，落块后更快进入下一轮（20×1.5s=30s 超时）
 };
 
 const MAIN_AVATAR = "0xAC9D450C69dF27ee290C90EC61c4B76154b0A21c";
@@ -319,6 +319,23 @@ async function getRaidId(blockIndex) {
 function hostOf(url) { try { return new URL(url).hostname.split(".")[0]; } catch (_) { return "node"; } }
 // 自愈诊断用的进程内状态（单次 job 生命周期）
 const RAIDS = { lastProbe: "" };
+// 方案2 周期压缩：单轮内不变量缓存，减少每轮多节点串行查询（不改变交易频率）。
+//   · agentAddress / 赛季表行：一场内不变
+//   · raid7 actionValue：装备/符文在 60s TTL 内不变；失败诊断或换剑意图时失效
+const WATCH_CACHE = {
+  agentAddress: null,
+  seasonRowByRaid: new Map(),
+  actionByPayNcg: new Map(),
+  actionTtlMs: 30 * 60 * 1000, // 整季装备符文不变，30 分钟 TTL 仅作长时防陈旧保险
+  seasonRowTtlMs: 120000, // cachedSheet 常失败并重试 5 轮×3 节点，短 TTL 兜底避免每轮卡数十秒
+};
+async function cachedSeasonRow(raidId) {
+  const hit = WATCH_CACHE.seasonRowByRaid.get(raidId);
+  if (hit && Date.now() - hit.at < WATCH_CACHE.seasonRowTtlMs) return hit.row;
+  const row = await getSeasonRow(raidId).catch(() => null);
+  if (row) WATCH_CACHE.seasonRowByRaid.set(raidId, { row, at: Date.now() });
+  return row;
+}
 async function getAgentAddress(avatar) {
   const d = await gqlRpc("query($a:Address!){ stateQuery { avatar(avatarAddress:$a){ agentAddress } } }", { a: avatar });
   return d.data?.stateQuery?.avatar?.agentAddress || null;
@@ -857,13 +874,17 @@ function decide({ raidId, row, raider, boss, tip, season = SEASON, handledLevel 
 async function runOnce(ctx, out, handledLevel = 0) {
   const tip = await getTip();
   const raidId = await getRaidId(tip);
-  const row = raidId != null ? await getSeasonRow(raidId).catch(() => null) : null;
-  let raider = null, boss = null;
+  // 方案2：赛季表行(带TTL缓存)、raider、boss、击杀奖励记录互不依赖，并发读取压低单轮耗时
+  let row = null, raider = null, boss = null, record = [];
   if (raidId != null) {
     const raiderAddr = derive(AVATAR, String(raidId));
     const bossAddr = derive(RAID_CONST, String(raidId));
-    raider = await getRaiderState(raiderAddr).catch(() => null);
-    boss = await getWorldBossState(bossAddr).catch(() => null);
+    [row, raider, boss, record] = await Promise.all([
+      cachedSeasonRow(raidId),
+      getRaiderState(raiderAddr).catch(() => null),
+      getWorldBossState(bossAddr).catch(() => null),
+      getKillRewardRecord(raidId).catch(() => []),
+    ]);
   }
   out.status = {
     tip: String(tip), raidId, season: row?.id ?? null,
@@ -884,7 +905,6 @@ async function runOnce(ctx, out, handledLevel = 0) {
   // 导致开赛后一直不打。实际上"未领引子还在"（存在 claimed=false）就绝不会死锁，
   // 只是领取天然滞后一级，等 boss 升到 9 级即自动可领。故改为只认「全已领」为真死锁。
   if (raidId != null) {
-    const record = await getKillRewardRecord(raidId).catch(() => []);
     const claimable = claimableLevels(record, boss?.level);
     const hasUnclaimed = record.some(x => !x.claimed);
     if (isRealDeadlock(record)) {
@@ -899,35 +919,47 @@ async function runOnce(ctx, out, handledLevel = 0) {
     }
   }
 
-  // 装备来源（用户 2026-12-20）：默认现场读当前穿戴（与冒险/竞技场一致），避免上赛季旧模板
-  // 含已卖时装导致"战斗没开始"。现场读取有 baseline 兜底；SUCCESS 模板仅 --use-success-template 应急。
+  // 装备/符文来源（2026-12-22 方案2 缓存）：整季装备符文不变，无需每笔交易现场重读库存+
+  // 构造 action（多节点串行，是单轮耗时大头）。按 raidId+payNcg 缓存 actionValue，
+  // 赛季切换 / 失败诊断要求刷新装备 / 换剑意图 时立即失效；30 分钟 TTL 仅作长时防陈旧保险。
   const isFirstBattle = isFirstBattleOfSeason(raider.latestBossLevel);
-  let loadout, buildMode;
-  if (USE_SUCCESS_TEMPLATE) {
-    try {
-      loadout = await resolveLoadoutFromMimir();
-      buildMode = "reuse-last-success-raid7";
-    } catch (e) {
-      log({ level: "warn", msg: "SUCCESS 模板不可用，回退现场构造（当前穿戴装备）", detail: e.message });
+  const cacheKey = `${raidId}:${d.payNcg}`;
+  const cachedAction = WATCH_CACHE.actionByPayNcg.get(cacheKey);
+  let actionValue = null, buildMode = "cached-season-loadout";
+  if (!HEAL.wantSword && !HEAL.baselineForced && cachedAction &&
+      cachedAction.raidId === raidId && Date.now() - cachedAction.at < WATCH_CACHE.actionTtlMs) {
+    actionValue = cachedAction.value;
+  }
+  if (!actionValue) {
+    let loadout;
+    if (USE_SUCCESS_TEMPLATE) {
+      try {
+        loadout = await resolveLoadoutFromMimir();
+        buildMode = "reuse-last-success-raid7";
+      } catch (e) {
+        log({ level: "warn", msg: "SUCCESS 模板不可用，回退现场构造（当前穿戴装备）", detail: e.message });
+      }
     }
+    if (!loadout) { loadout = await resolveLoadout(); buildMode = "live-equip+tmpl-rune"; }
+    // 自愈：首战未达 S 级后，下一轮按换剑意图把爆伤武器换成 9 级剑重试。
+    if (HEAL.wantSword) {
+      loadout = swapToSword9(loadout);
+      buildMode += "+sword9";
+      out.swordSwap = { swapped: loadout.swordSwapped, reason: loadout.swordReason };
+      log({ level: "info", msg: "自愈：换剑重试（爆伤→9级剑）", ...out.swordSwap });
+    }
+    actionValue = buildRaidAction(loadout, d.payNcg);
+    WATCH_CACHE.actionByPayNcg.set(cacheKey, { value: actionValue, raidId, at: Date.now() });
   }
-  if (!loadout) { loadout = await resolveLoadout(); buildMode = "live-equip+tmpl-rune"; }
-  // 自愈：首战未达 S 级后，下一轮按换剑意图把爆伤武器换成 9 级剑重试。
-  if (HEAL.wantSword) {
-    loadout = swapToSword9(loadout);
-    buildMode += "+sword9";
-    out.swordSwap = { swapped: loadout.swordSwapped, reason: loadout.swordReason };
-    log({ level: "info", msg: "自愈：换剑重试（爆伤→9级剑）", ...out.swordSwap });
-  }
-  const actionValue = buildRaidAction(loadout, d.payNcg);
   out.action = { typeId: TYPE_ID, payNcg: d.payNcg, ticketMode: d.ticketMode, build: buildMode,
-                 isFirstBattle };
-  log({ level: "info", msg: "构造 raid7 action 完成", payNcg: d.payNcg, ticketMode: d.ticketMode,
+                 isFirstBattle, cached: buildMode === "cached-season-loadout" };
+  log({ level: "info", msg: "raid7 action 就绪", payNcg: d.payNcg, ticketMode: d.ticketMode,
         isFirstBattle, buildMode });
 
   if (DRY) { out.result = "dry-run（未提交）"; return; }
   if (!ctx) throw new Error("缺少签名上下文");
-  const agent = await getAgentAddress(AVATAR);
+  if (!WATCH_CACHE.agentAddress) WATCH_CACHE.agentAddress = await getAgentAddress(AVATAR);
+  const agent = WATCH_CACHE.agentAddress;
   if (!agent || agent.toLowerCase() !== ctx.signer.toString().toLowerCase()) {
     throw new Error(`私钥与 avatar 不匹配（signer=${ctx.signer.toString()}, agent=${agent}）`);
   }
@@ -949,6 +981,7 @@ async function runOnce(ctx, out, handledLevel = 0) {
     out.failureDiag = diag;
     if (diag.action === "refresh_loadout") {
       HEAL.baselineForced = false; // 强制走现场重读（不用 SUCCESS 模板）
+      WATCH_CACHE.actionByPayNcg.clear(); // 缓存的 action 可能含失效 GUID，必须重建
       log({ level: "warn", msg: "自愈：交易失败诊断为装备/符文失效，下轮强制现场重读", ...diag });
     }
     if (diag.action === "deadlock") {
@@ -1088,6 +1121,7 @@ async function main() {
           // 新赛季 / 首次拿到 raidId：水位归零，从头紧跟 boss 等级；自愈状态也按赛季重置。
           if (activeRaidId !== null) log({ level: "info", msg: "赛季切换，本地水位归零", from: activeRaidId, to: raidNow });
           activeRaidId = raidNow; handledLevel = 0; lastAttemptLevel = null; consecutiveFails = 0;
+          WATCH_CACHE.actionByPayNcg.clear(); WATCH_CACHE.seasonRowByRaid.clear();
           resetHealOnNewSeason(raidNow);
         }
 
@@ -1147,9 +1181,12 @@ async function main() {
         // 未定论 / 未成功 / 未升级 / 票价护栏未通过：都继续蹲，下一轮重判。
       } catch (e) { log({ level: "warn", msg: "本轮检查异常，稍后重试", detail: e.message }); }
       // 动态节奏：rush/steady 每8秒、kill/rank 用 GAP_MS（默认8秒，盯升级轮询）。
+      // 方案2：kill 阶段战斗 SUCCESS 后不空等 8s，立刻复查是否已升级（未升级时下一轮
+      // no_level_up 会自动 sleep GAP_MS；已升级则抢在连跳窗口内尽早提交）。不改变出块频率。
       const curPhase = out.decision?.phase || out.phase;
       const gap = curPhase === "rush" ? RUSH_GAP_MS : curPhase === "steady" ? STEADY_GAP_MS : GAP_MS;
-      await sleepMs(gap);
+      const skipGap = curPhase === "kill" && out.result === "战斗提交成功（SUCCESS）";
+      await sleepMs(skipGap ? 0 : gap);
     }
     // 预算耗尽 → 正常交棒（扫货链不间断）；只有上面硬停止分支已设 out.handoff 时才保留 none。
     if (!out.handoff) out.handoff = "budget_exhausted";
