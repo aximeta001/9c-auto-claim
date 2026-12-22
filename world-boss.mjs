@@ -236,11 +236,14 @@ async function gqlRpc(query, variables = {}) {
 // 2026-12-22 修复：链上 Long 字段偶尔以 BigInt 进入日志对象，直接 JSON.stringify 会抛
 // "Do not know how to serialize a BigInt" 让整个 job 以 exit 1 崩溃（赛季38开赛实测）。
 // 统一 replacer：安全整数转 Number，其余转字符串，绝不让日志反过来杀死战斗进程。
-function log(obj) {
-  console.log(JSON.stringify({ ts: new Date().toISOString(), ...obj }, (_, v) =>
+function safeJson(obj) {
+  return JSON.stringify(obj, (_, v) =>
     typeof v === "bigint"
       ? (v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : v.toString())
-      : v));
+      : v);
+}
+function log(obj) {
+  console.log(safeJson({ ts: new Date().toISOString(), ...obj }));
 }
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1053,7 +1056,7 @@ async function main() {
       };
       log({ level: "info", msg: "构造验证成功（未提交交易）", ...out.detail });
     } catch (e) { out.ok = false; out.error = e.message; }
-    console.log(JSON.stringify(out));
+    console.log(safeJson(out));
     if (!out.ok) process.exit(1);
     return;
   }
@@ -1063,7 +1066,7 @@ async function main() {
     const tip = await getTip().catch(() => null);
     if (tip != null && tip < BigInt(ARM_BLOCK)) {
       log({ level: "info", msg: "启动门控：tip 未到 arm_block，秒退", tip: String(tip), armBlock: ARM_BLOCK });
-      console.log(JSON.stringify({ ...out, armed: false, tip: String(tip), armBlock: ARM_BLOCK,
+      console.log(safeJson({ ...out, armed: false, tip: String(tip), armBlock: ARM_BLOCK,
         result: "not_armed（tip 未到启动区块，秒退）" }));
       return;
     }
@@ -1073,8 +1076,8 @@ async function main() {
   let ctx = null;
   if (!DRY) {
     try { ctx = await makeCtx(); }
-    catch (e) { log({ level: "error", msg: "私钥加载失败", detail: e.message }); out.ok = false; out.error = e.message; console.log(JSON.stringify(out)); process.exit(1); }
-    if (!ctx) { out.ok = false; out.error = "缺少 NC_PRIVATE_KEY"; console.log(JSON.stringify(out)); process.exit(1); }
+    catch (e) { log({ level: "error", msg: "私钥加载失败", detail: e.message }); out.ok = false; out.error = e.message; console.log(safeJson(out)); process.exit(1); }
+    if (!ctx) { out.ok = false; out.error = "缺少 NC_PRIVATE_KEY"; console.log(safeJson(out)); process.exit(1); }
   }
 
   if (WATCH) {
@@ -1086,7 +1089,7 @@ async function main() {
       if (!pre.started) {
         out.handoff = "prewarm_timeout";
         out.result = "prewarm_timeout（预热预算内未开赛，交棒重燃）";
-        console.log(JSON.stringify(out));
+        console.log(safeJson(out));
         return;
       }
     }
@@ -1188,13 +1191,13 @@ async function main() {
     // 预算耗尽 → 正常交棒（扫货链不间断）；只有上面硬停止分支已设 out.handoff 时才保留 none。
     if (!out.handoff) out.handoff = "budget_exhausted";
     out.rounds = rounds; out.handledLevel = handledLevel; out.elapsedSec = Math.round((Date.now() - started) / 1000);
-    console.log(JSON.stringify(out));
+    console.log(safeJson(out));
     return;
   }
 
   try { await runOnce(ctx, out); }
   catch (e) { log({ level: "error", msg: "执行失败", detail: e.message }); out.ok = false; out.error = e.message; }
-  console.log(JSON.stringify(out));
+  console.log(safeJson(out));
   if (!out.ok) process.exit(1);
 }
 
@@ -1389,6 +1392,8 @@ function selfTest() {
   ok("非死锁-混合记录", isRealDeadlock(rec) === false);
   ok("默认复用SUCCESS装备模板(不现场构造)", USE_SUCCESS_TEMPLATE === true);
   ok("log BigInt安全序列化", (() => { const s = JSON.stringify({x:123n},(_,v)=>typeof v==="bigint"?Number(v):v); return s === '{"x":123}'; })());
+  ok("safeJson 交棒输出含BigInt不崩溃", safeJson({ handoff: "budget_exhausted", tip: 12218516n, big: 99999999999999999999n })
+    === '{"handoff":"budget_exhausted","tip":12218516,"big":"99999999999999999999"}');
 
   // 2026-12-20 开赛预热/分层轮巡常量与自愈断言。
   ok("预热近场间隔=15秒", NEAR_GAP_MS === 15000);
@@ -1398,8 +1403,8 @@ function selfTest() {
   ok("hostOf 提取短节点名", hostOf("https://heimdall6.9capi.com/graphql") === "heimdall6");
   ok("默认未启用wait-start", WAIT_START === false);
 
-  console.log(JSON.stringify({ selfTest: { pass, fail, ok: fail === 0 } }));
+  console.log(safeJson({ selfTest: { pass, fail, ok: fail === 0 } }));
   if (fail > 0) process.exit(1);
 }
 
-main().catch(e => { console.log(JSON.stringify({ ts: new Date().toISOString(), level: "error", fatal: e.message })); process.exit(1); });
+main().catch(e => { console.log(safeJson({ ts: new Date().toISOString(), level: "error", fatal: e.message })); process.exit(1); });
