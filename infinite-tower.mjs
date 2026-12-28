@@ -103,12 +103,13 @@ const numArg = (flag, def) => {
   return Number.isFinite(n) ? n : def;
 };
 const TARGET_SEASON = Math.max(1, Math.trunc(numArg("--season", 14)));
-// 【按区块预唤醒】只有链上 tip 达到 ARM_BLOCK - LEAD_BLOCKS 才真正进入高频蹲守；
-// 否则单次检查直接秒退，避免换季前几十天白跑 watch 浪费 runner。ARM_BLOCK=0 表示关闭此机制。
+// 【按区块预武装】只有链上 tip 达到 ARM_BLOCK - LEAD_BLOCKS 才允许进入蹲守；
+// 默认 LEAD_BLOCKS=50000（≈112h），确保赛季结束前数天就已建立不断档的 watch 接力队列，
+// 绝不依赖 GitHub cron 在换季前几十分钟准点命中（实测 cron 常延迟 4~7h）。ARM_BLOCK=0 关闭此机制。
 const ARM_BLOCK = Math.max(0, Math.trunc(numArg("--arm-block", 0)));
-const LEAD_BLOCKS = Math.max(0, Math.trunc(numArg("--lead-blocks", 200)));
-// 抢首层要快：默认 20 秒轮询一次链上状态（赛季一上链最多 20 秒内命中）。
-const GAP_MS = Math.max(5000, numArg("--gap-ms", 20000));
+const LEAD_BLOCKS = Math.max(0, Math.trunc(numArg("--lead-blocks", 50000)));
+// 抢首层要快：近场默认 3 秒轮询一次链上状态（赛季一上链最多 3 秒内命中）。
+const GAP_MS = Math.max(2000, numArg("--gap-ms", 3000));
 // 单个 job 长驻预算，默认 5.5h（< GitHub 单 job 6h 上限），耗尽后交棒给下一个 job。
 // 注意单位是「秒」：下限 10 秒（便于 --max-watch-seconds 60 快速验证交棒），再 ×1000 转毫秒。
 const MAX_WATCH_MS = Math.max(10, numArg("--max-watch-seconds", 330 * 60)) * 1000;
@@ -592,13 +593,28 @@ async function main() {
           out.handoff = "none";
           break;
         }
+        // 【队列秒退】若目标赛季第1层已被打通（自己或用户手动），立刻 done，
+        // 让 concurrency 队列中后续排队的 job 全部秒退，不白占数小时 runner。
+        if (out.status && Number(out.status.season) >= TARGET_SEASON && Number(out.status.clearedFloor) >= 1) {
+          out.done = true;
+          out.handoff = "none";
+          out.result = "目标赛季第1层已通关，队列后续 job 秒退";
+          log({ level: "info", msg: out.result, season: out.status.season, clearedFloor: out.status.clearedFloor });
+          break;
+        }
         if (out.result && out.result.startsWith("交易未成功")) { out.handoff = "none"; break; }   // 已上链定论，不重复提交、不接力
         if (out.result && out.result.startsWith("交易未定论")) { out.handoff = "none"; break; }   // 已提交，等链上确认，不接力空转
         if (out.result && out.result.startsWith("交易 SUCCESS 但未确认通关")) { out.handoff = "none"; break; }  // 已花票，等人工复核
       } catch (e) {
         log({ level: "warn", msg: "本轮检查异常，稍后重试", detail: e.message });
       }
-      await sleepMs(GAP_MS);
+      // 自适应轮询：远场省 API，距开赛 ≤600 块起提速，≤100 块进入 3 秒冲刺。
+      let gap = GAP_MS;
+      const tip = out.status && out.status.tip != null ? BigInt(out.status.tip) : null;
+      const toStart = tip != null && ARM_BLOCK > 0 ? ARM_BLOCK - Number(tip) : null;
+      if (toStart == null || toStart > 600) gap = Math.max(GAP_MS, 30000);
+      else if (toStart > 100) gap = Math.max(GAP_MS, 5000);
+      await sleepMs(gap);
     }
     if (!out.done && !out.handoff) {
       // 【修复 2026-11-18】只有「从未提交过交易、仅因预算耗尽」才交棒。

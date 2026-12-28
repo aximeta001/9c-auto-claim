@@ -5,23 +5,22 @@ name: 9C 无限塔 下一赛季自动冲塔 (Heimdall)
 # infinite_tower_battle 打第 1 层 —— 个人补票时钟锚定在「首次进塔」那一笔，
 # 越早打第 1 层越早开始计时。
 #
-# 【按区块预唤醒 2026-11-18】链上赛季表证实：第14期 start=12305511 = 第12期 end+1（无缝衔接），
-#   且第11/13期被治理跳号，根本不存在。第12期约 42 天后才结束，没必要现在就每 10 分钟空跑 watch。
-#   故新增「前置 tip 探测」step：每次调度先用一次 curl 查 tip，未到 12305511-200=12305311 就直接
-#   结束整个 job（不 checkout、不 npm ci、不解 keystore，成本近乎为零）；进入窗口才拉起 watch 高频蹲守。
-#   即使 cron 延迟错过窗口，只要 tip 已过阈值，任意一轮触发仍会立即进入 watch 并冲塔。
+# 【2026-12-28 重构：目标改为「开赛秒级冲 1 楼，一张免费票都不能少」】
+#   免费票机制（InfiniteTowerInfo.TryRefillDailyTickets）：赛季重置时给 1 票并把补票时钟
+#   锚定在「首笔 infinite_tower_battle 所在块」，之后每 5400 块（≈12h）补 1 张。
+#   首笔延迟超过 5400 块就会整季少 1 张免费票，因此「延迟几小时再冲」不可接受。
 #
-# 【为什么不用 schedule 当主力】GitHub 的 schedule cron 在高负载时会延迟数十分钟
-#   甚至整点丢弃，抢首层完全靠不住。本 workflow 复用领奖链已验证的高可用架构：
+#   实测 GitHub Actions schedule 虽然写了每 10 分钟，2026-12-24~28 实际间隔达 4~7 小时：
+#   旧的「提前 200 块≈27 分钟才武装」窗口几乎必然被 cron 错过，是根本缺陷。
 #
-#   主力：job 内 infinite-tower.mjs --watch 长驻，进程内每 20 秒轮询链上一次，
-#         赛季一排期上链，最多 20 秒内命中并提交（不等下一条 cron）。
-#   接力：单个 job 守满预算（默认 5.5h < 6h 上限）后打印
-#         {"handoff":"budget_exhausted"}，本文件末尾的接力 step 用
-#         workflow_dispatch REST API 即时刻下一个 job，concurrency 组保证串行无缝。
-#   停止：冲塔成功 / 交易定论后打印 {"done":...} / 非交棒结果，接力 step 不接力，
-#         赛季内不再空转浪费 runner 额度。
-#   保险：schedule 每 10 分钟只作「接力链意外断裂时重新点火」，链正常时根本用不到。
+#   新架构（不依赖 cron 准点性）：
+#   1) 提前武装：lead_blocks 默认 50000 块（≈112h），赛前数天起任意一次触发即可进入 watch；
+#   2) 常驻队列：concurrency: 9c-infinite-tower (cancel-in-progress:false) 让所有 armed 的 run
+#      自动串行排队，前一棒预算耗尽即无缝接下一棒，形成覆盖开赛时刻的不间断蹲守链；
+#      赛前由外部一次性填满队列，彻底摆脱对 GitHub cron 的依赖；
+#   3) 秒级命中：watch 内自适应轮询，距开赛 ≤100 块时每 3 秒查一次链，赛季一激活立即现造+提交；
+#   4) 成功秒退：目标赛季第1层已通关后当轮立即 done，队列中后续 job 也秒退，不空耗 runner；
+#   5) 接力 step：仅在配置了 NC_DISPATCH_TOKEN(PAT) 时即时补棒；无 PAT 时由 concurrency 队列接管。
 #
 #  判定（脚本内只读链上权威状态，全部满足才提交）：
 #    · infiniteTowerId >= 14 且 isActive 且 clearedFloor < 1 且 remainingTickets >= 1
@@ -38,8 +37,8 @@ name: 9C 无限塔 下一赛季自动冲塔 (Heimdall)
 
 on:
   schedule:
-    # 仅「断链重燃」保险：即使被 GitHub 延迟/丢弃也不影响主力接力链。
-    - cron: '7,17,27,37,47,57 * * * *'
+    # 断链重燃保险 + 队列补给；主力是已填满的常驻队列，不靠 cron 准点。
+    - cron: '*/5 * * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -51,13 +50,13 @@ on:
         type: string
         default: '14'
       arm_block:
-        description: '预定换季起始区块（默认 12305511=第14期；tip 到达 [arm_block-lead_blocks] 才真正蹲守）'
+        description: '预定换季起始区块（默认 12305511=第14期）'
         type: string
         default: '12305511'
       lead_blocks:
-        description: '提前多少块进入蹲守窗口（默认 200 块≈27 分钟）'
+        description: '提前多少块允许武装蹲守（默认 50000≈112h，保证提前建立不断档队列）'
         type: string
-        default: '200'
+        default: '50000'
       max_watch_seconds:
         description: '仅调试：本次蹲守预算秒数，留空=默认 5.5h；填 60 可一分钟验证交棒'
         type: string
@@ -86,9 +85,9 @@ jobs:
           LEAD_BLOCKS: ${{ inputs.lead_blocks }}
         run: |
           set -o pipefail
-          AB="${ARM_BLOCK:-12305511}"; LB="${LEAD_BLOCKS:-200}"
+          AB="${ARM_BLOCK:-12305511}"; LB="${LEAD_BLOCKS:-50000}"
           case "$AB" in ''|*[!0-9]*) AB="12305511";; esac
-          case "$LB" in ''|*[!0-9]*) LB="200";; esac
+          case "$LB" in ''|*[!0-9]*) LB="50000";; esac
           ARM_AT=$((AB - LB))
           echo "arm_block=$AB lead_blocks=$LB 窗口起点=$ARM_AT"
           # 手工演练(dry_run=true)不设闸门：便于随时验证流程；真跑(schedule/dispatch 真跑)才拦截
@@ -163,15 +162,15 @@ jobs:
           WATCH_SEC: ${{ inputs.max_watch_seconds }}
         run: |
           set -o pipefail
-          # 主力真跑：--watch 常驻高频轮询。schedule 触发或手工取消 dry_run 勾选 = 真跑。
-          EXTRA="--watch --gap-ms 20000"
+          # 主力真跑：--watch 常驻，近场 3 秒轮询（远场由脚本自动降频省 API）。
+          EXTRA="--watch --gap-ms 3000"
           if [ "$EVENT" = "workflow_dispatch" ] && [ "$DRY" = "true" ]; then
             # 手工演练不带 arm 开关（tip 未到窗口也能验证入口流程）；真跑带 arm 作脚本层双保险。
             EXTRA="$EXTRA --dry-run"
           else
-            AB="${ARM_BLOCK:-12305511}"; LB="${LEAD_BLOCKS:-200}"
+            AB="${ARM_BLOCK:-12305511}"; LB="${LEAD_BLOCKS:-50000}"
             case "$AB" in ''|*[!0-9]*) AB="12305511";; esac
-            case "$LB" in ''|*[!0-9]*) LB="200";; esac
+            case "$LB" in ''|*[!0-9]*) LB="50000";; esac
             EXTRA="$EXTRA --arm-block $AB --lead-blocks $LB"
           fi
           case "$SEASON" in
@@ -212,9 +211,9 @@ jobs:
           echo "检测到正常交棒，发起接力…"
           SEASON_IN="${SEASON:-14}"
           case "$SEASON_IN" in ''|*[!0-9]*) SEASON_IN="14" ;; esac
-          AB_IN="${ARM_BLOCK:-12305511}"; LB_IN="${LEAD_BLOCKS:-200}"
+          AB_IN="${ARM_BLOCK:-12305511}"; LB_IN="${LEAD_BLOCKS:-50000}"
           case "$AB_IN" in ''|*[!0-9]*) AB_IN="12305511";; esac
-          case "$LB_IN" in ''|*[!0-9]*) LB_IN="200";; esac
+          case "$LB_IN" in ''|*[!0-9]*) LB_IN="50000";; esac
           CODE=""
           for i in 1 2 3; do
             CODE=$(curl -sS -m 30 -o "$RUNNER_TEMP/relay_resp.txt" -w "%{http_code}" -X POST \
