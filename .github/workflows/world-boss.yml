@@ -87,6 +87,10 @@ on:
         description: '默认不勾选=boss≥300 且 latest≥300 停手（300级打过后停）。勾选后临时启动 300+ 伤害占比连续打（后期自行规划次数时用）'
         type: boolean
         default: false
+      battles:
+        description: '按次数连续战斗（类似 AB Sweep）：填数字 N 则纯手动连打 N 笔就退出，300级后不核对等级、无等级间隔、不扣NCG/免费票，不常驻不接力；留空=常规 watch 蹲守'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -317,6 +321,7 @@ jobs:
           WATCH_SEC: ${{ inputs.max_watch_seconds }}
           USE_FREE: ${{ inputs.use_free_ticket }}
           FORCE_RANK: ${{ inputs.force_rank }}
+          BATTLES: ${{ inputs.battles }}
           SEASON_START: ${{ vars.NC_WB_SEASON_START }}
           NEAR_WINDOW: ${{ vars.NC_WB_NEAR_WINDOW }}
           NEAR_GAP: ${{ vars.NC_WB_NEAR_GAP_MS }}
@@ -324,7 +329,12 @@ jobs:
           set -o pipefail
           # 2026-12-22: kill 盯升级轮询 15s→8s（boss 全服推动会连跳，15s 漏中间级如 52→55 漏 53/54）；
           # 8s 是单 signer 每块1笔的物理上限，更快发现升级、减少漏级，且未升级不提交→不增交易数。
-          EXTRA="--watch --gap-ms 8000"
+          # 2026-12-29：填了 battles=N → 纯次数 Sweep（打满 N 笔即退，不常驻/不接力/不核对等级）；
+          #   留空 → 常规 --watch 蹲守链（300级打穿即停手，靠接力持续）。
+          case "${BATTLES:-}" in
+            ''|*[!0-9]*) EXTRA="--watch --gap-ms 8000" ;;
+            *) EXTRA="--battles $BATTLES --gap-ms 8000" ;;
+          esac
           # 门票（用户 2026-12-20）：脚本默认一律 NCG 买票（漏洞模式 p=true）。
           # 仅显式勾选 use_free_ticket 才回退 --use-free-ticket（免费票优先），schedule 重燃永远走漏洞模式。
           if [ "$USE_FREE" = "true" ] && [ "$EVENT" != "schedule" ]; then EXTRA="$EXTRA --use-free-ticket"; fi

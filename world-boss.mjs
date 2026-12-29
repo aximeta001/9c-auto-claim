@@ -155,6 +155,12 @@ const numArg = (flag, def) => {
   const n = Number(args[i + 1]);
   return Number.isFinite(n) ? n : def;
 };
+// 按次数连续战斗（用户 2026-12-29 定，类似 AB Sweep）：
+//   --battles N = 纯手动批量打 N 笔就退出，不常驻、不接力、不核对等级/升级，
+//   仅受链上物理间隔（worldboss_required_interval≈每块1笔≈8s）与票价/赛季末/死锁安全护栏约束。
+//   漏洞模式 p=true 且 remain≥1 → 不扣 NCG、不消耗免费票。300 级后照样连续打。
+const BATTLES = Math.max(0, Math.trunc(numArg("--battles", 0)));
+const SWEEP = BATTLES > 0;
 // SEASON=0 表示跟随链上 raidId；>0 表示显式锁定该赛季。
 const SEASON = Math.max(0, Math.trunc(numArg("--season", SEASON_DEFAULT)));
 // 启动门控：tip 到达 ARM_BLOCK 才真正开始打（用户要求约 11889221 之后）。ARM_BLOCK=0 关闭。
@@ -819,7 +825,7 @@ async function confirmTxAcrossNodes(txId, tries = CFG.confirmTries) {
 }
 
 // ---------------- 判定：本轮是否打、用什么票 ----------------
-function decide({ raidId, row, raider, boss, tip, season = SEASON, handledLevel = 0 }) {
+function decide({ raidId, row, raider, boss, tip, season = SEASON, handledLevel = 0, sweep = SWEEP }) {
   if (raidId == null) return { ok: false, reason: "赛季空档期（raidId 读不到），跳过", code: "gap" };
   // season=0 → 自动跟随链上当前 raidId（不校验赛季号）；>0 → 仅打显式锁定的赛季。
   if (season > 0 && raidId !== season) return {
@@ -833,28 +839,30 @@ function decide({ raidId, row, raider, boss, tip, season = SEASON, handledLevel 
   const chainLv = Number(raider.latestBossLevel || 0);
 
   // ── 300 级最终等级（用户 2026-12-22 澄清：「300级停」= 把 300 级也打了）──
-  // boss≥300 且 latest≥300：300 级已打过（299 级奖励已领、300 级已打穿）→ 停手，不空转刷 rank。
-  // boss≥300 且 latest<300：最后一级连续打穿（[final]），领掉 299 级奖励。
-  // 仅显式 --force-rank 才进入 rank 连续打（应急/用户按需临时启动）。
-  if (Number.isFinite(bossLv) && bossLv >= RANK_PHASE_LEVEL
+  // 自动 watch 链默认：boss≥300 且 latest≥300 → 停手（skip:rank_cap），不空转刷 rank。
+  // 【2026-12-29 用户新要求】按次数 Sweep（--battles N）时：300 级后不再核对等级、不设间隔、
+  //   连续打满 N 笔即停（类似 AB Sweep）；不扣 NCG、不消耗免费票（漏洞模式 p=true + remain≥1）。
+  if (!sweep && Number.isFinite(bossLv) && bossLv >= RANK_PHASE_LEVEL
       && chainLv >= RANK_PHASE_LEVEL && !FORCE_RANK) return {
     ok: false, reason: `boss ${bossLv}≥${RANK_PHASE_LEVEL} 且已打过300级(latest=${chainLv})——停手线，本季不再打（--force-rank 可临时启动）`,
     code: "rank_cap", bossLv, phase: "cap" };
 
-  // ── 战斗节奏（用户 2026-12-20 定、2026-12-22 补 [final]）──
+  // ── 战斗节奏（用户 2026-12-20 定、2026-12-22 补 [final]、2026-12-29 补 [sweep]）──
   // [rush]   boss < 30           连续打，不看升级：早期跳级快，漏一级就少一份奖励
-  // [steady] 30 ≤ boss < 50      每8秒打，不看升级（原16秒→8秒，统一节奏；漏洞模式不扣票/NCG）
+  // [steady] 30 ≤ boss < 50      每8秒打，不看升级（统一节奏；漏洞模式不扣票/NCG）
   // [kill]   50 ≤ boss < 300     盯升级才打：8s 轮询快速发现升级，水位防链上滞后重复
   // [final]  boss ≥ 300 且 latest < 300  连续打穿最后一级，领取 299 级击杀奖励
   // [rank]   boss ≥ 300 && FORCE_RANK    连续打（应急模式）
+  // [sweep]  --battles N         全程连续打、不核对等级、不盯升级，打满 N 笔即停
   let phase;
-  if (!Number.isFinite(bossLv)) phase = "kill";
+  if (sweep) phase = "sweep";
+  else if (!Number.isFinite(bossLv)) phase = "kill";
   else if (bossLv >= RANK_PHASE_LEVEL && FORCE_RANK) phase = "rank";
   else if (bossLv >= FINAL_LEVEL) phase = "final";
   else if (bossLv < RUSH_LEVEL) phase = "rush";
   else if (bossLv < STEADY_LEVEL) phase = "steady";
   else phase = "kill";
-  const continuous = phase === "rush" || phase === "steady" || phase === "final" || phase === "rank";
+  const continuous = phase === "rush" || phase === "steady" || phase === "final" || phase === "rank" || phase === "sweep";
 
   const latestLv = Math.max(chainLv, Number(handledLevel) || 0);
   if (!continuous && (!Number.isFinite(bossLv) || bossLv <= latestLv)) return {
@@ -866,6 +874,11 @@ function decide({ raidId, row, raider, boss, tip, season = SEASON, handledLevel 
   // 【不再有"买满40停止"】——漏洞模式根本不消耗 NCG，买满无意义，rank 阶段更需持续打。
   const remain = Number(raider.remainChallengeCount || 0);
   const purchased = Number(raider.purchaseCount || 0);
+  // 【漏洞锚点护栏】p=true 不扣 NCG/免费票的前提是 remainChallengeCount≥1：
+  //   Raid.cs 仅当 remain<1 才进入扣 NCG 分支；remain≥1 时 Update(payNcg=true) 不减免费票。
+  //   Sweep 模式下若锚点不足（remain<1），继续发 p=true 会真扣 NCG → 必须停手，绝不花 NCG。
+  if (sweep && remain < 1) return {
+    ok: false, reason: `漏洞锚点不足（remain=${remain}<1），继续 p=true 会扣 NCG，停手`, code: "no_anchor", phase };
   let payNcg, ticketMode;
   if (remain >= 1 && !NCG_ONLY) {
     payNcg = false; ticketMode = "free";
@@ -874,7 +887,7 @@ function decide({ raidId, row, raider, boss, tip, season = SEASON, handledLevel 
       ok: false, reason: `票价护栏未通过（ticket_price=${row?.ticketPrice}, additional=${row?.additionalPrice}, max=${row?.maxPurchase}），不买票`, code: "ticket_unsafe", phase };
     payNcg = true; ticketMode = "ncg";
   }
-  const phaseLabel = { rush: "早期连续打", steady: "中期连续打", kill: "击杀奖励盯升级", final: "300级打穿收尾", rank: "伤害占比连续打" }[phase];
+  const phaseLabel = { rush: "早期连续打", steady: "中期连续打", kill: "击杀奖励盯升级", final: "300级打穿收尾", rank: "伤害占比连续打", sweep: "按次数连续打(Sweep)" }[phase];
   return {
     ok: true, phase, code: "hit",
     reason: `命中：${phaseLabel} boss ${bossLv}（链上latest=${chainLv}, 水位=${handledLevel}），${ticketMode}票`,
@@ -1090,6 +1103,56 @@ async function main() {
     if (!ctx) { out.ok = false; out.error = "缺少 NC_PRIVATE_KEY"; console.log(safeJson(out)); process.exit(1); }
   }
 
+  if (SWEEP) {
+    // ── 按次数连续战斗（用户 2026-12-29 定，类似 AB Sweep）──
+    // 纯手动批量：打满 BATTLES 笔即退出，不常驻、不交棒、不核对等级/升级。
+    // 300 级后不设等级间隔，仅保留链上物理间隔（worldboss_required_interval≈每块1笔≈8s）
+    // 与票价/锚点/赛季末/死锁安全护栏；漏洞模式 p=true + remain≥1 → 不扣 NCG、不消耗免费票。
+    const started = Date.now();
+    out.mode = "sweep"; out.targetBattles = BATTLES;
+    log({ level: "info", msg: `进入按次数连续战斗（Sweep）：目标 ${BATTLES} 笔，不核对等级、无等级间隔、漏洞模式不扣票/NCG`,
+          targetBattles: BATTLES, gapMs: GAP_MS, season: SEASON > 0 ? SEASON : "follow", ncgOnly: NCG_ONLY });
+    let success = 0, rounds = 0;
+    const txIds = [];
+    while (success < BATTLES) {
+      rounds++; out.round = rounds;
+      out.submitted = false; out.txId = undefined; out.txResult = undefined;
+      out.firstBattleClear = undefined; out.deadlock = undefined; out.failureDiag = undefined; out.swordSwap = undefined;
+      try {
+        await runOnce(ctx, out, 0);
+      } catch (e) {
+        out.ok = false; out.result = `Sweep 本轮异常停止：${e.message}`;
+        log({ level: "error", msg: "Sweep 本轮异常停止", detail: e.message });
+        break;
+      }
+      if (DRY) {
+        out.done = true; out.handoff = "none"; out.rounds = rounds;
+        out.result = `dry-run（未提交；预览 ${BATTLES} 笔 Sweep，decision=${out.decision?.code}，ticketMode=${out.decision?.ticketMode}）`;
+        log({ level: "info", msg: out.result });
+        console.log(safeJson(out));
+        return;
+      }
+      if (out.txId) txIds.push(out.txId);
+      if (out.result === "战斗提交成功（SUCCESS）") {
+        success++; out.success = success;
+        log({ level: "info", msg: "Sweep 战斗成功，继续下一笔", success, target: BATTLES,
+              txId: out.txId, bossLevel: out.status?.bossLevel, remain: out.decision?.remain, purchased: out.decision?.purchased });
+        if (success >= BATTLES) break;
+      } else {
+        out.ok = false; out.stopReason = out.result;
+        log({ level: "warn", msg: "Sweep 非成功结果，立即停手（不重复提交，避免 nonce 冲突/误扣费）", result: out.result });
+        break;
+      }
+      await sleepMs(GAP_MS);
+    }
+    out.done = success >= BATTLES;
+    out.handoff = "none";
+    out.rounds = rounds; out.txIds = txIds;
+    out.elapsedSec = Math.round((Date.now() - started) / 1000);
+    console.log(safeJson(out));
+    return;
+  }
+
   if (WATCH) {
     // ── 开赛预热（用户 2026-12-20）：远场低频、近场15秒，读到 raidId 立即开打 ──
     // 仅 --wait-start 启用；独立预算，不计入战斗蹲守时间。预热耗尽则交棒重燃再探。
@@ -1289,6 +1352,13 @@ function selfTest() {
   ok("300级已打过即停手", dCap300.ok === false && dCap300.code === "rank_cap" && dCap300.phase === "cap");
   const dCapOver = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 305 }), boss: boss({ level: 310 }) });
   ok("超过300也停手", dCapOver.ok === false && dCapOver.code === "rank_cap");
+  // [sweep] --battles N：300级后不核对等级、连续打，且 remain≥1 锚点护栏。
+  const dSweepCap = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 300 }), boss: boss({ level: 300 }), sweep: true });
+  ok("Sweep-300级后不核对等级连续打", dSweepCap.ok === true && dSweepCap.phase === "sweep" && dSweepCap.code === "hit" && dSweepCap.payNcg === true);
+  const dSweepKill = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 299 }), boss: boss({ level: 299 }), sweep: true });
+  ok("Sweep-未升级也连续打", dSweepKill.ok === true && dSweepKill.phase === "sweep");
+  const dSweepNoAnchor = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 300, remainChallengeCount: 0 }), boss: boss({ level: 300 }), sweep: true });
+  ok("Sweep-锚点不足停手防扣NCG", dSweepNoAnchor.ok === false && dSweepNoAnchor.code === "no_anchor");
 
   // ── 本地水位防重复打同一级（仅 kill 阶段）──
   const dHandled = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 60 }), boss: boss({ level: 61 }), handledLevel: 61 });
