@@ -160,6 +160,10 @@ jobs:
           ARM_BLOCK: ${{ inputs.arm_block }}
           LEAD_BLOCKS: ${{ inputs.lead_blocks }}
           WATCH_SEC: ${{ inputs.max_watch_seconds }}
+          # 2026-12-30 第14期开赛实测：实时 inventory 装备临时变动（多2件装备/少2件时装）
+          #   会导致第1层 FAILURE(System.Exception: There is no selected skills)。
+          #   改为强制复用最近 SUCCESS firstClear 笔的已验证 loadout，确保首层一次过、不浪费票。
+          TOWER_LOADOUT: history
         run: |
           set -o pipefail
           # 主力真跑：--watch 常驻，近场 3 秒轮询（远场由脚本自动降频省 API）。

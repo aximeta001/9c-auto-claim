@@ -238,6 +238,13 @@ async function resolveLoadout(avatar) {
     log({ level: "warn", msg: "读取最近成功笔 loadout 失败", detail: String(e.message) });
     return null;
   });
+  // 应急开关：实时装备与新赛季楼层条件/无技能装备冲突导致 FAILURE 时，强制复用最近 SUCCESS 笔 loadout。
+  if (String(process.env.TOWER_LOADOUT || "").toLowerCase() === "history") {
+    if (!hist) throw new Error("TOWER_LOADOUT=history 但无可用历史成功 loadout");
+    log({ level: "info", msg: "loadout=强制历史成功笔（TOWER_LOADOUT=history）", source: hist.source,
+          equipments: hist.equipmentIds.length, costumes: hist.costumeIds.length });
+    return hist;
+  }
   const liveQ = `query($a:Address!){ stateQuery { avatar(avatarAddress:$a){
     inventory { equipments { itemId equipped } costumes { itemId equipped } } } } }`;
   try {
