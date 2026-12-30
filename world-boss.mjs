@@ -825,6 +825,15 @@ async function confirmTxAcrossNodes(txId, tries = CFG.confirmTries) {
 }
 
 // ---------------- 判定：本轮是否打、用什么票 ----------------
+// Lib9c GameConfigSheet: daily_worldboss_interval=10800（每10800块补满 MaxChallengeCount=3）。
+// 与 Raid.cs / WorldBossHelper.CanRefillTicket 完全一致。
+const DAILY_WB_REFILL_INTERVAL = 10800;
+function canRefillDailyTicket(tip, refillBlockIndex, seasonStart, interval = DAILY_WB_REFILL_INTERVAL) {
+  const t = Number(tip), r = Number(refillBlockIndex), s = Number(seasonStart);
+  if (!Number.isFinite(t) || !Number.isFinite(r) || !Number.isFinite(s) || interval <= 0) return false;
+  return Math.trunc((t - s) / interval) > Math.trunc((r - s) / interval);
+}
+
 function decide({ raidId, row, raider, boss, tip, season = SEASON, handledLevel = 0, sweep = SWEEP }) {
   if (raidId == null) return { ok: false, reason: "赛季空档期（raidId 读不到），跳过", code: "gap" };
   // season=0 → 自动跟随链上当前 raidId（不校验赛季号）；>0 → 仅打显式锁定的赛季。
@@ -876,9 +885,12 @@ function decide({ raidId, row, raider, boss, tip, season = SEASON, handledLevel 
   const purchased = Number(raider.purchaseCount || 0);
   // 【漏洞锚点护栏】p=true 不扣 NCG/免费票的前提是 remainChallengeCount≥1：
   //   Raid.cs 仅当 remain<1 才进入扣 NCG 分支；remain≥1 时 Update(payNcg=true) 不减免费票。
-  //   Sweep 模式下若锚点不足（remain<1），继续发 p=true 会真扣 NCG → 必须停手，绝不花 NCG。
-  if (sweep && remain < 1) return {
-    ok: false, reason: `漏洞锚点不足（remain=${remain}<1），继续 p=true 会扣 NCG，停手`, code: "no_anchor", phase };
+  //   例外：若本笔已跨过 CanRefillTicket 周期，Raid.cs 会先把 remain 补满到 3 再判定，
+  //   因此即使入场 remain=0，本笔 p=true 也不扣 NCG、并重建锚点（后续连续零成本）。
+  //   除此之外锚点不足（remain<1 且本笔不补票）一律停手，绝不花 NCG。
+  const willRefill = canRefillDailyTicket(tip, raider?.refillBlockIndex, row?.start);
+  if (sweep && remain < 1 && !willRefill) return {
+    ok: false, reason: `漏洞锚点不足（remain=${remain}<1 且本笔未到补票周期），继续 p=true 会扣 NCG，停手`, code: "no_anchor", phase };
   let payNcg, ticketMode;
   if (remain >= 1 && !NCG_ONLY) {
     payNcg = false; ticketMode = "free";
@@ -1114,6 +1126,7 @@ async function main() {
           targetBattles: BATTLES, gapMs: GAP_MS, season: SEASON > 0 ? SEASON : "follow", ncgOnly: NCG_ONLY });
     let success = 0, rounds = 0;
     const txIds = [];
+    let anchorPurchase = null;
     while (success < BATTLES) {
       rounds++; out.round = rounds;
       out.submitted = false; out.txId = undefined; out.txResult = undefined;
@@ -1131,6 +1144,17 @@ async function main() {
         log({ level: "info", msg: out.result });
         console.log(safeJson(out));
         return;
+      }
+      // 零扣费实时护栏：一旦 purchaseCount 上涨（真扣了 NCG），立刻停手，绝不继续连打扩大损失。
+      const purchasedNow = out.decision?.purchased;
+      if (Number.isFinite(purchasedNow)) {
+        if (anchorPurchase === null) anchorPurchase = purchasedNow;
+        else if (purchasedNow !== anchorPurchase) {
+          out.ok = false;
+          out.stopReason = `Sweep 检测到购票次数 ${anchorPurchase}→${purchasedNow}（疑似真扣 NCG），立即停手`;
+          log({ level: "error", msg: out.stopReason, txId: out.txId });
+          break;
+        }
       }
       if (out.txId) txIds.push(out.txId);
       if (out.result === "战斗提交成功（SUCCESS）") {
@@ -1357,8 +1381,11 @@ function selfTest() {
   ok("Sweep-300级后不核对等级连续打", dSweepCap.ok === true && dSweepCap.phase === "sweep" && dSweepCap.code === "hit" && dSweepCap.payNcg === true);
   const dSweepKill = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 299 }), boss: boss({ level: 299 }), sweep: true });
   ok("Sweep-未升级也连续打", dSweepKill.ok === true && dSweepKill.phase === "sweep");
-  const dSweepNoAnchor = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 300, remainChallengeCount: 0 }), boss: boss({ level: 300 }), sweep: true });
-  ok("Sweep-锚点不足停手防扣NCG", dSweepNoAnchor.ok === false && dSweepNoAnchor.code === "no_anchor");
+  const dSweepNoAnchor = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 300, remainChallengeCount: 0, refillBlockIndex: 11889221 }), boss: boss({ level: 300 }), sweep: true });
+  ok("Sweep-锚点不足且未到补票周期停手防扣NCG", dSweepNoAnchor.ok === false && dSweepNoAnchor.code === "no_anchor");
+  const dSweepRefillRebuild = decide({ ...base, tip: 11889221n + 10800n, raidId: 37, row,
+    raider: raider({ latestBossLevel: 300, remainChallengeCount: 0, refillBlockIndex: 11889221 }), boss: boss({ level: 300 }), sweep: true });
+  ok("Sweep-锚点0但本笔跨补票周期可零成本重建锚点", dSweepRefillRebuild.ok === true && dSweepRefillRebuild.code === "hit" && dSweepRefillRebuild.payNcg === true);
 
   // ── 本地水位防重复打同一级（仅 kill 阶段）──
   const dHandled = decide({ ...base, raidId: 37, row, raider: raider({ latestBossLevel: 60 }), boss: boss({ level: 61 }), handledLevel: 61 });
