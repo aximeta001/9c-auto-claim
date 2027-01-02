@@ -88,15 +88,18 @@ const ENV = { ...loadEnv(), ...process.env };
 
 const CFG = {
   privateKey: ENV.NC_PRIVATE_KEY || "",
-  statusRpc: "https://heimdall6.9capi.com/graphql",
+  // 2027-01-02 修复：heimdall6 超时 / heimdall7 502 时，若把死节点放前面，
+  // 每次 gqlRpc 都要白等 45s×2 才轮到可用节点，3 笔战斗耗时 20 分钟。
+  // 把主节点 heimdall-rpc-1 放首位；另两个仅作主节点失败时的兜底。
+  statusRpc: "https://heimdall-rpc-1.nine-chronicles.com/graphql",
   rpcUrls: [
-    "https://heimdall6.9capi.com/graphql",
     "https://heimdall-rpc-1.nine-chronicles.com/graphql",
+    "https://heimdall6.9capi.com/graphql",
     "https://heimdall7.9capi.com/graphql",
   ],
   mimir: "https://mimir.nine-chronicles.dev/heimdall/graphql/",
-  confirmTries: 20,
-  confirmIntervalMs: 1500, // 2026-12-22 方案2：确认轮询 5s→1.5s，落块后更快进入下一轮（20×1.5s=30s 超时）
+  confirmTries: 40,
+  confirmIntervalMs: 1500, // 2026-12-22 方案2：确认轮询 5s→1.5s，落块后更快进入下一轮（40×1.5s≈60s 超时）
 };
 
 const MAIN_AVATAR = "0xAC9D450C69dF27ee290C90EC61c4B76154b0A21c";
@@ -808,17 +811,19 @@ async function confirmTxAcrossNodes(txId, tries = CFG.confirmTries) {
   const q = "query($t:TxId!){ transaction { transactionResult(txId:$t){ txStatus blockIndex exceptionNames } } }";
   let lastUnconfirmed = null;
   for (let i = 0; i < tries; i++) {
-    const results = await Promise.all(CFG.rpcUrls.map(async (url) => {
-      try { const d = await gql(url, q, { t: txId }, 20000); return d.data?.transaction?.transactionResult; }
-      catch (_) { return null; }
-    }));
-    let confirmed = null;
-    for (const r of results) {
+    // 2027-01-02 修复：不再 Promise.all 等全部节点。任一节点响应即采信；
+    // 死节点（heimdall6 超时 / heimdall7 502）只在主节点也失败时才落到，避免每次确认白等 20s。
+    for (const url of CFG.rpcUrls) {
+      let r = null;
+      try {
+        const d = await gql(url, q, { t: txId }, 6000);
+        r = d.data?.transaction?.transactionResult;
+      } catch (_) { continue; }
       if (!r) continue;
-      if (isConfirmedTerminal(r)) { confirmed = r; break; }
+      if (isConfirmedTerminal(r)) return r;
       if (!lastUnconfirmed || r.txStatus === "PENDING") lastUnconfirmed = r;
+      break; // 拿到有效响应即止（包含 PENDING），下一轮再查
     }
-    if (confirmed) return confirmed;
     if (i < tries - 1) await sleepMs(CFG.confirmIntervalMs);
   }
   return lastUnconfirmed || { txStatus: "PENDING" };
